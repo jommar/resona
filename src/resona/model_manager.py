@@ -1,13 +1,16 @@
-"""Lazy model loading with single-active-model management."""
+"""Lazy model loading with single-active-model management, inference optimizations, and audio post-processing."""
 
 import os
-import sys
-import io
+import tempfile
 import logging
 import threading
+import wave
+import struct
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from typing import Optional
+
+import numpy as np
 
 from resona.profiles import PROFILES
 
@@ -23,6 +26,56 @@ warnings.filterwarnings("ignore", message=".*pad_token_id.*")
 warnings.filterwarnings("ignore", message=".*sox.*")
 
 logger = logging.getLogger("resona")
+
+# ---------------------------------------------------------------------------
+# Inference optimizations — environment-controlled feature flags
+# ---------------------------------------------------------------------------
+
+_RESONA_COMPILE = os.environ.get("RESONA_TORCH_COMPILE", "").lower() in ("1", "true", "yes")
+_RESONA_COMPILE_MODE = os.environ.get("RESONA_COMPILE_MODE", "reduce-overhead")
+_RESONA_NORMALIZE = os.environ.get("RESONA_NORMALIZE", "1").lower() in ("1", "true", "yes")
+_RESONA_TRIM_SILENCE = os.environ.get("RESONA_TRIM_SILENCE", "1").lower() in ("1", "true", "yes")
+
+
+def _detect_attn_impl():
+    """Return the best available attention implementation, or None for default."""
+    explicit = os.environ.get("RESONA_ATTN_IMPL", "")
+    if explicit:
+        return explicit
+    try:
+        import flash_attn  # noqa: F401
+        return "flash_attention_2"
+    except ImportError:
+        pass
+    return None  # use model default (usually "sdpa" on modern torch)
+
+
+def post_process_audio(wav, sr, target_rms=0.1):
+    """Apply RMS normalization and silence trimming to a waveform.
+
+    Returns a float32 numpy array.
+    """
+    wav = np.asarray(wav, dtype=np.float32).copy()
+
+    if _RESONA_TRIM_SILENCE:
+        threshold = 0.01 * np.max(np.abs(wav))
+        if threshold > 0:
+            non_silent = np.where(np.abs(wav) > threshold)[0]
+            if len(non_silent) > 0:
+                pad = max(int(sr * 0.05), 1)  # 50 ms padding
+                start = max(0, non_silent[0] - pad)
+                end = min(len(wav), non_silent[-1] + pad + 1)
+                wav = wav[start:end]
+
+    if _RESONA_NORMALIZE:
+        rms = np.sqrt(np.mean(wav ** 2))
+        if rms > 0:
+            wav = wav * (target_rms / rms)
+        peak = np.max(np.abs(wav))
+        if peak > 0.99:
+            wav = wav / peak * 0.99
+
+    return wav
 
 MODEL_MAP = {
     "0.6B": {
@@ -89,6 +142,16 @@ LANGUAGES = [
     "French", "Russian", "Portuguese", "Spanish", "Italian",
     "Auto",
 ]
+
+
+def _write_silent_wav(path: str, duration_s: float = 0.8, sr: int = 16000):
+    """Write a silent mono 16-bit WAV file for voice_clone warmup."""
+    n_samples = int(sr * duration_s)
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack(f"<{n_samples}h", *([0] * n_samples)))
 
 
 class suppress_noise:
@@ -167,16 +230,101 @@ class ModelManager:
                 import torch
                 from qwen_tts import Qwen3TTSModel
 
-                self._model = Qwen3TTSModel.from_pretrained(
-                    self._get_model_path(mode),
-                    device_map=self._device,
-                    dtype=torch.bfloat16,
-                )
+                load_kwargs: dict = {
+                    "device_map": self._device,
+                    "dtype": torch.bfloat16,
+                }
+                attn = _detect_attn_impl()
+                if attn:
+                    load_kwargs["attn_implementation"] = attn
+                    logger.info("Using attention implementation: %s", attn)
+
+                try:
+                    self._model = Qwen3TTSModel.from_pretrained(
+                        self._get_model_path(mode),
+                        **load_kwargs,
+                    )
+                except TypeError:
+                    if attn:
+                        logger.warning(
+                            "attn_implementation='%s' not supported by qwen-tts, "
+                            "loading with default attention", attn,
+                        )
+                        load_kwargs.pop("attn_implementation", None)
+                        self._model = Qwen3TTSModel.from_pretrained(
+                            self._get_model_path(mode),
+                            **load_kwargs,
+                        )
+                    else:
+                        raise
+
+                if _RESONA_COMPILE:
+                    target = getattr(self._model, "model", self._model)
+                    if hasattr(target, "forward"):
+                        try:
+                            compiled = torch.compile(
+                                target, mode=_RESONA_COMPILE_MODE,
+                            )
+                            if target is self._model:
+                                self._model = compiled
+                            else:
+                                self._model.model = compiled
+                            logger.info(
+                                "Model compiled with mode=%s", _RESONA_COMPILE_MODE,
+                            )
+                        except Exception as exc:
+                            logger.warning("torch.compile failed: %s", exc)
+
+                self._warmup(mode)
+
             self._current_mode = mode
             self._loaded = True
             logger.info("%s model loaded successfully", mode)
         finally:
             self._loading = False
+
+    def _warmup(self, mode: str):
+        """Run a tiny inference to warm CUDA kernels and avoid first-call latency."""
+        logger.info("Running warmup for %s", mode)
+
+        def _run():
+            if mode == "custom_voice":
+                self._model.generate_custom_voice(
+                    text=["warmup"], language=["Auto"],
+                    speaker=["Ryan"], instruct=[""],
+                )
+            elif mode == "voice_design":
+                self._model.generate_voice_design(
+                    text=["warmup"], language=["Auto"],
+                    instruct=["neutral"],
+                )
+            elif mode == "voice_clone":
+                with tempfile.NamedTemporaryFile(
+                    suffix=".wav", prefix="resona_warmup_", delete=True,
+                ) as tmp:
+                    _write_silent_wav(tmp.name, duration_s=0.8, sr=16000)
+                    self._model.generate_voice_clone(
+                        text=["warmup"], language=["Auto"],
+                        ref_audio=tmp.name, ref_text="warmup",
+                    )
+
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                _run()
+                end.record()
+                torch.cuda.synchronize()
+                elapsed = start.elapsed_time(end)
+                logger.info("Warmup completed in %.0f ms", elapsed)
+            else:
+                _run()
+                logger.info("Warmup completed")
+        except Exception as exc:
+            logger.warning("Warmup skipped: %s", exc)
 
     def get_model(self, mode: str):
         with self._lock:

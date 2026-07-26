@@ -3,11 +3,15 @@
 import time
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from mcp.server import Server
 from mcp.types import Tool, TextContent
-from resona.model_manager import ModelManager, suppress_noise
+from resona.model_manager import (
+    ModelManager, suppress_noise, post_process_audio,
+    SPEAKERS, LANGUAGES,
+)
 
 logger = logging.getLogger("resona")
 manager = ModelManager()
@@ -15,6 +19,87 @@ manager = ModelManager()
 app = Server("resona")
 _executor = ThreadPoolExecutor(max_workers=2)
 _jobs: dict[str, dict] = {}
+
+# ---------------------------------------------------------------------------
+# Stale job cleanup daemon — prevents unbounded _jobs growth
+# ---------------------------------------------------------------------------
+
+_JOB_TTL_SECONDS = 1800  # 30 minutes
+
+def _cleanup_stale_jobs():
+    while True:
+        time.sleep(300)
+        now = time.time()
+        stale = [
+            p for p, j in list(_jobs.items())
+            if now - j.get("_created", 0) > _JOB_TTL_SECONDS
+        ]
+        for p in stale:
+            del _jobs[p]
+        if stale:
+            logger.debug("Cleaned up %d stale job(s)", len(stale))
+
+_cleanup_thread = threading.Thread(target=_cleanup_stale_jobs, daemon=True)
+_cleanup_thread.start()
+
+# ---------------------------------------------------------------------------
+# Input validation
+# ---------------------------------------------------------------------------
+
+def _validate_generation_args(name: str, arguments: dict):
+    text = arguments.get("text", [])
+    language = arguments.get("language", [])
+
+    if not text or not isinstance(text, list):
+        raise ValueError("'text' must be a non-empty array of strings")
+    if not language or not isinstance(language, list):
+        raise ValueError("'language' must be a non-empty array of strings")
+    if len(text) != len(language):
+        raise ValueError(
+            f"'text' length ({len(text)}) must match 'language' length ({len(language)})"
+        )
+
+    for i, lang in enumerate(language):
+        if lang not in LANGUAGES:
+            raise ValueError(
+                f"Invalid language '{lang}' at index {i}. "
+                f"Use list_languages to see valid options."
+            )
+
+    if name == "custom_voice":
+        speaker = arguments.get("speaker", [])
+        if not speaker or not isinstance(speaker, list):
+            raise ValueError("'speaker' must be a non-empty array of strings")
+        if len(speaker) != len(text):
+            raise ValueError(
+                f"'speaker' length ({len(speaker)}) must match 'text' length ({len(text)})"
+            )
+        for i, spk in enumerate(speaker):
+            if spk not in SPEAKERS:
+                raise ValueError(
+                    f"Invalid speaker '{spk}' at index {i}. "
+                    f"Use list_speakers to see valid options."
+                )
+        instruct = arguments.get("instruct", [])
+        if instruct and len(instruct) != len(text):
+            raise ValueError(
+                f"'instruct' length ({len(instruct)}) must match 'text' length ({len(text)})"
+            )
+
+    elif name == "voice_design":
+        instruct = arguments.get("instruct", [])
+        if not instruct or not isinstance(instruct, list):
+            raise ValueError("'instruct' must be a non-empty array of strings")
+        if len(instruct) != len(text):
+            raise ValueError(
+                f"'instruct' length ({len(instruct)}) must match 'text' length ({len(text)})"
+            )
+
+    elif name == "voice_clone":
+        if not arguments.get("ref_audio"):
+            raise ValueError("'ref_audio' is required for voice_clone")
+        if not arguments.get("ref_text"):
+            raise ValueError("'ref_text' is required for voice_clone")
 
 
 def _generation_schema(extra_props: dict, required_extra: list[str]):
@@ -148,8 +233,10 @@ async def list_tools():
 def _write_audio_to_paths(wavs, sr, paths):
     import soundfile as sf
 
-    for wav, path in zip(wavs, paths):
-        sf.write(path, wav, sr)
+    with ThreadPoolExecutor(max_workers=min(len(wavs), 8)) as pool:
+        futures = [pool.submit(sf.write, path, wav, sr) for wav, path in zip(wavs, paths)]
+        for f in as_completed(futures):
+            f.result()
 
 
 @app.call_tool()
@@ -209,6 +296,8 @@ async def call_tool(name: str, arguments: dict):
         if name not in ("custom_voice", "voice_design", "voice_clone"):
             return [TextContent(type="text", text=f"Unknown tool: {name}")]
 
+        _validate_generation_args(name, arguments)
+
         text = arguments["text"]
         language = arguments["language"]
 
@@ -230,8 +319,9 @@ async def call_tool(name: str, arguments: dict):
             kwargs["ref_audio"] = arguments["ref_audio"]
             kwargs["ref_text"] = arguments["ref_text"]
 
+        now = time.time()
         for f in files:
-            _jobs[f] = {"status": "pending"}
+            _jobs[f] = {"status": "pending", "_created": now}
 
         _executor.submit(_generate_bg, name, kwargs)
 
@@ -249,34 +339,45 @@ def _generate_bg(mode: str, kwargs: dict):
     text = kwargs["text"]
     language = kwargs["language"]
     files = kwargs["files"]
+
+    status = {"status": "loading_model", "_created": time.time()}
+    for f in files:
+        _jobs[f] = status
+
     try:
         with suppress_noise():
             if mode == "custom_voice":
                 model = manager.get_model("custom_voice")
+                status["status"] = "generating"
                 wavs, sr = model.generate_custom_voice(
                     text=text, language=language,
                     speaker=kwargs["speaker"], instruct=kwargs["instruct"],
                 )
             elif mode == "voice_design":
                 model = manager.get_model("voice_design")
+                status["status"] = "generating"
                 wavs, sr = model.generate_voice_design(
                     text=text, language=language, instruct=kwargs["instruct"],
                 )
             elif mode == "voice_clone":
                 model = manager.get_model("voice_clone")
+                status["status"] = "generating"
                 wavs, sr = model.generate_voice_clone(
                     text=text, language=language,
                     ref_audio=kwargs["ref_audio"], ref_text=kwargs["ref_text"],
                 )
 
+        wavs = [post_process_audio(w, sr) for w in wavs]
+
+        status["status"] = "writing_files"
         _write_audio_to_paths(wavs, sr, files)
-        for f in files:
-            _jobs[f] = {"status": "done"}
+
+        status["status"] = "done"
 
     except Exception as e:
         logger.exception("Background generation failed for %s", mode)
-        for f in files:
-            _jobs[f] = {"status": "error", "error": str(e)}
+        status["status"] = "error"
+        status["error"] = str(e)
 
 
 def _preload_bg(mode: str):
