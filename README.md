@@ -38,15 +38,24 @@ is on your PATH. Add to your MCP client config:
       "env": {
         "RESONA_DEVICE": "cuda:0",
         "RESONA_OUTPUT_DIR": "/tmp/resona",
-        "RESONA_MODEL_SIZE": "1.7B"
-        // "RESONA_TORCH_COMPILE": "1",
-        // "RESONA_NORMALIZE": "1",
-        // "RESONA_TRIM_SILENCE": "1"
+        "RESONA_MODEL_SIZE": "1.7B",
+        "RESONA_TORCH_COMPILE": "1",
+        "RESONA_NORMALIZE": "1",
+        "RESONA_TRIM_SILENCE": "1"
       }
     }
   }
 }
 ```
+
+| Env | What it does |
+|-----|-------------|
+| `RESONA_DEVICE` | GPU device (`cuda:0`) |
+| `RESONA_OUTPUT_DIR` | Where WAV files are written |
+| `RESONA_MODEL_SIZE` | `1.7B` (best quality) or `0.6B` (lower VRAM) |
+| `RESONA_TORCH_COMPILE` | Set to `1` to JIT-compile the model for ~20% faster inference |
+| `RESONA_NORMALIZE` | RMS volume normalization (default on) |
+| `RESONA_TRIM_SILENCE` | Strip leading/trailing dead air (default on) |
 
 #### OpenCode (`~/.config/opencode/opencode.json`)
 
@@ -60,15 +69,24 @@ is on your PATH. Add to your MCP client config:
       "environment": {
         "RESONA_DEVICE": "cuda:0",
         "RESONA_OUTPUT_DIR": "/tmp/resona",
-        "RESONA_MODEL_SIZE": "1.7B"
-        // "RESONA_TORCH_COMPILE": "1",
-        // "RESONA_NORMALIZE": "1",
-        // "RESONA_TRIM_SILENCE": "1"
+        "RESONA_MODEL_SIZE": "1.7B",
+        "RESONA_TORCH_COMPILE": "1",
+        "RESONA_NORMALIZE": "1",
+        "RESONA_TRIM_SILENCE": "1"
       }
     }
   }
 }
 ```
+
+| Env | What it does |
+|-----|-------------|
+| `RESONA_DEVICE` | GPU device (`cuda:0`) |
+| `RESONA_OUTPUT_DIR` | Where WAV files are written |
+| `RESONA_MODEL_SIZE` | `1.7B` (best quality) or `0.6B` (lower VRAM) |
+| `RESONA_TORCH_COMPILE` | Set to `1` to JIT-compile the model for ~20% faster inference |
+| `RESONA_NORMALIZE` | RMS volume normalization (default on) |
+| `RESONA_TRIM_SILENCE` | Strip leading/trailing dead air (default on) |
 
 If instead you cloned the repo and used `uv sync`, use `uv run resona` as
 the command path in both configs above.
