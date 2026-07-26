@@ -44,6 +44,22 @@ Add to your MCP client config (`claude_desktop_config.json`,
 }
 ```
 
+### Install the Skill (optional)
+
+For AI assistants like Claude Code or OpenCode, install the skill so the
+assistant knows how to use the tools effectively:
+
+```bash
+# For OpenCode
+cp SKILL.md ~/.config/opencode/skills/resona/SKILL.md
+
+# For Claude Code
+cp SKILL.md ~/.claude/skills/resona/SKILL.md
+```
+
+If you installed via git clone, `SKILL.md` is in the repo root. If you
+installed via pip/uv, download it from the repository.
+
 ### Verify
 
 Ask your assistant: **"list my resona speakers"**
