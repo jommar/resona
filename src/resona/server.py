@@ -17,25 +17,38 @@ _executor = ThreadPoolExecutor(max_workers=2)
 _jobs: dict[str, dict] = {}
 
 
+def _generation_schema(extra_props: dict, required_extra: list[str]):
+    base = {
+        "text": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "One or more text strings to synthesize",
+        },
+        "language": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Language per text string. Use 'Auto' for auto-detection.",
+        },
+        "output_dir": {
+            "type": "string",
+            "description": "Optional directory to write audio files to. Defaults to RESONA_OUTPUT_DIR or ./output.",
+        },
+    }
+    return {
+        "type": "object",
+        "properties": {**base, **extra_props},
+        "required": ["text", "language"] + required_extra,
+    }
+
+
 @app.list_tools()
 async def list_tools():
     return [
         Tool(
             name="custom_voice",
             description="Generate speech using a preset voice. Supports 9 speakers across 10 languages. Use list_speakers to see available voices.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "One or more text strings to synthesize",
-                    },
-                    "language": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Language per text string. Use 'Auto' for auto-detection.",
-                    },
+            inputSchema=_generation_schema(
+                {
                     "speaker": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -47,50 +60,28 @@ async def list_tools():
                         "description": "Optional voice instruction per text (e.g. 'Very happy tone', 'Angry and fast')",
                     },
                 },
-                "required": ["text", "language", "speaker"],
-            },
+                ["speaker"],
+            ),
         ),
         Tool(
             name="voice_design",
             description="Design a voice from a natural language description. The model creates a synthetic voice matching your description.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "One or more text strings to synthesize",
-                    },
-                    "language": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Language per text string. Use 'Auto' for auto-detection.",
-                    },
+            inputSchema=_generation_schema(
+                {
                     "instruct": {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Voice description per text (e.g. 'Deep male narrator, slow and solemn')",
                     },
                 },
-                "required": ["text", "language", "instruct"],
-            },
+                ["instruct"],
+            ),
         ),
         Tool(
             name="voice_clone",
             description="Clone any voice from a 3-second reference audio and synthesize new speech in that voice.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "One or more text strings to synthesize in the cloned voice",
-                    },
-                    "language": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Language per text string. Use 'Auto' for auto-detection.",
-                    },
+            inputSchema=_generation_schema(
+                {
                     "ref_audio": {
                         "type": "string",
                         "description": "Path or URL to reference audio file (WAV, MP3, etc.)",
@@ -100,8 +91,8 @@ async def list_tools():
                         "description": "Exact transcription of what is spoken in the reference audio",
                     },
                 },
-                "required": ["text", "language", "ref_audio", "ref_text"],
-            },
+                ["ref_audio", "ref_text"],
+            ),
         ),
         Tool(
             name="list_speakers",
@@ -221,7 +212,8 @@ async def call_tool(name: str, arguments: dict):
         text = arguments["text"]
         language = arguments["language"]
 
-        output_dir = manager.output_dir
+        output_dir = Path(arguments["output_dir"]) if arguments.get("output_dir") else manager.output_dir
+        output_dir.mkdir(parents=True, exist_ok=True)
         files = []
         ts = int(time.time() * 1000)
         for i in range(len(text)):
