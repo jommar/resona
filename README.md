@@ -61,6 +61,11 @@ If the model hasn't downloaded yet, the first generation call will download
 | `RESONA_MODEL_CUSTOM_VOICE_PATH` | auto | Override HuggingFace path for custom voice model |
 | `RESONA_MODEL_VOICE_DESIGN_PATH` | auto | Override HuggingFace path for voice design model |
 | `RESONA_MODEL_VOICE_CLONE_PATH` | auto | Override HuggingFace path for voice clone model |
+| `RESONA_TORCH_COMPILE` | (off) | Set to `1` to compile the model with `torch.compile` for faster inference |
+| `RESONA_COMPILE_MODE` | `reduce-overhead` | torch.compile mode, only used when `RESONA_TORCH_COMPILE=1` |
+| `RESONA_ATTN_IMPL` | auto | Override attention implementation (`flash_attention_2`, `sdpa`, `eager`) |
+| `RESONA_NORMALIZE` | `1` | RMS volume normalization on output audio |
+| `RESONA_TRIM_SILENCE` | `1` | Trim leading/trailing silence from output audio |
 
 ## Tools
 
@@ -114,7 +119,7 @@ educational, conversational, emotional, commercial, and character categories.
 
 ## Return Format
 
-All audio tools return:
+All audio tools return immediately:
 
 ```json
 {
@@ -122,6 +127,12 @@ All audio tools return:
   "total": 1
 }
 ```
+
+Use `check_job` to poll file status. Progress stages: `pending` →
+`loading_model` → `generating` → `writing_files` → `done`.
+
+Completed files are cleaned from the job tracker after polling. Stale jobs
+expire after 30 minutes.
 
 ## English Profiles (28)
 
