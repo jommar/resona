@@ -4,6 +4,7 @@ import os
 import sys
 import io
 import logging
+import threading
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from typing import Optional
@@ -91,19 +92,15 @@ LANGUAGES = [
 
 
 class suppress_noise:
-    """Suppress stdout/stderr from library imports, subprocess calls, and model ops."""
+    """Thread-safe stdout/stderr suppression for library calls."""
 
     def __init__(self):
         self._devnull = None
-        self._saved = None
         self._out_ctx = None
         self._err_ctx = None
 
     def __enter__(self):
         self._devnull = open(os.devnull, "w")
-        self._saved = os.dup(1), os.dup(2)
-        os.dup2(self._devnull.fileno(), 1)
-        os.dup2(self._devnull.fileno(), 2)
         self._out_ctx = redirect_stdout(self._devnull)
         self._err_ctx = redirect_stderr(self._devnull)
         self._out_ctx.__enter__()
@@ -113,10 +110,6 @@ class suppress_noise:
     def __exit__(self, *args):
         self._err_ctx.__exit__(*args)
         self._out_ctx.__exit__(*args)
-        os.dup2(self._saved[0], 1)
-        os.dup2(self._saved[1], 2)
-        os.close(self._saved[0])
-        os.close(self._saved[1])
         self._devnull.close()
 
 
@@ -124,6 +117,9 @@ class ModelManager:
     def __init__(self):
         self._model = None
         self._current_mode: Optional[str] = None
+        self._loading: bool = False
+        self._loaded: bool = False
+        self._lock = threading.Lock()
         self._size = os.environ.get("RESONA_MODEL_SIZE", "1.7B")
         self._device = os.environ.get("RESONA_DEVICE", "cuda:0")
         self._output_dir = Path(
@@ -138,6 +134,14 @@ class ModelManager:
     @property
     def current_mode(self) -> Optional[str]:
         return self._current_mode
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    @property
+    def is_loading(self) -> bool:
+        return self._loading
 
     @property
     def model_size(self) -> str:
@@ -155,29 +159,40 @@ class ModelManager:
         return os.environ.get(env_key, models[mode])
 
     def _load_model(self, mode: str):
+        self._loading = True
+        self._loaded = False
         logger.info("Loading %s model: %s", mode, self._get_model_path(mode))
-        with suppress_noise():
-            import torch
-            from qwen_tts import Qwen3TTSModel
+        try:
+            with suppress_noise():
+                import torch
+                from qwen_tts import Qwen3TTSModel
 
-            self._model = Qwen3TTSModel.from_pretrained(
-                self._get_model_path(mode),
-                device_map=self._device,
-                dtype=torch.bfloat16,
-            )
-        self._current_mode = mode
-        logger.info("%s model loaded successfully", mode)
+                self._model = Qwen3TTSModel.from_pretrained(
+                    self._get_model_path(mode),
+                    device_map=self._device,
+                    dtype=torch.bfloat16,
+                )
+            self._current_mode = mode
+            self._loaded = True
+            logger.info("%s model loaded successfully", mode)
+        finally:
+            self._loading = False
 
     def get_model(self, mode: str):
-        if self._current_mode != mode:
-            if self._model is not None:
-                del self._model
-                self._model = None
-                import torch
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            self._load_model(mode)
-        return self._model
+        with self._lock:
+            if self._current_mode != mode:
+                if self._model is not None:
+                    del self._model
+                    self._model = None
+                    self._loaded = False
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                self._load_model(mode)
+            return self._model
+
+    def preload(self, mode: str):
+        return self.get_model(mode)
 
     def get_speakers(self):
         return SPEAKERS
