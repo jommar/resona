@@ -12,37 +12,66 @@ models with voice cloning, voice design, and preset voices in 10 languages.
 ### Install
 
 ```bash
-uv tool install git+https://github.com/your-org/resona
+uv tool install git+https://github.com/jommar/resona
 ```
 
 For local development:
 
 ```bash
-git clone https://github.com/your-org/resona
+git clone https://github.com/jommar/resona
 cd resona
 uv sync
 ```
 
 ### Configure MCP Client
 
-Add to your MCP client config (`claude_desktop_config.json`,
-`.opencode/config.json`, etc.):
+If you installed via `uv tool install` (recommended), the `resona` command
+is on your PATH. Add to your MCP client config:
+
+#### Claude Desktop (`claude_desktop_config.json`)
 
 ```json
 {
   "mcpServers": {
     "resona": {
-      "command": "uvx",
-      "args": ["resona"],
+      "command": "resona",
       "env": {
         "RESONA_DEVICE": "cuda:0",
         "RESONA_OUTPUT_DIR": "/tmp/resona",
         "RESONA_MODEL_SIZE": "1.7B"
+        // "RESONA_TORCH_COMPILE": "1",
+        // "RESONA_NORMALIZE": "1",
+        // "RESONA_TRIM_SILENCE": "1"
       }
     }
   }
 }
 ```
+
+#### OpenCode (`~/.config/opencode/opencode.json`)
+
+```json
+{
+  "mcp": {
+    "resona": {
+      "type": "local",
+      "command": ["resona"],
+      "enabled": true,
+      "environment": {
+        "RESONA_DEVICE": "cuda:0",
+        "RESONA_OUTPUT_DIR": "/tmp/resona",
+        "RESONA_MODEL_SIZE": "1.7B"
+        // "RESONA_TORCH_COMPILE": "1",
+        // "RESONA_NORMALIZE": "1",
+        // "RESONA_TRIM_SILENCE": "1"
+      }
+    }
+  }
+}
+```
+
+If instead you cloned the repo and used `uv sync`, use `uv run resona` as
+the command path in both configs above.
 
 ### Install the Skill (optional)
 
@@ -50,15 +79,19 @@ For AI assistants like Claude Code or OpenCode, install the skill so the
 assistant knows how to use the tools effectively:
 
 ```bash
-# For OpenCode
+# From a git clone
+mkdir -p ~/.config/opencode/skills/resona
 cp SKILL.md ~/.config/opencode/skills/resona/SKILL.md
 
-# For Claude Code
+# Or for Claude Code
+mkdir -p ~/.claude/skills/resona
 cp SKILL.md ~/.claude/skills/resona/SKILL.md
-```
 
-If you installed via git clone, `SKILL.md` is in the repo root. If you
-installed via pip/uv, download it from the repository.
+# If installed via uv/pip without cloning, download directly:
+mkdir -p ~/.config/opencode/skills/resona
+curl -fsSL https://raw.githubusercontent.com/jommar/resona/master/SKILL.md \
+  -o ~/.config/opencode/skills/resona/SKILL.md
+```
 
 ### Verify
 
@@ -132,6 +165,23 @@ Returns supported languages including `Auto` for automatic detection.
 Returns 35 pre-configured voice profiles across professional, narration,
 educational, conversational, emotional, commercial, and character categories.
 28 English profiles covering age, gender, tone, and personality.
+
+### `check_job`
+
+Poll generation status for one or more file paths. Returns `pending`,
+`done`, or `error` with optional error message. Progress stages visible
+during generation: `loading_model` → `generating` → `writing_files`.
+
+### `model_status`
+
+Check whether the model is loaded, loading, or idle. Returns current mode
+and model size.
+
+### `preload`
+
+Preload a voice model into memory. Accepts `mode` (`custom_voice`,
+`voice_design`, `voice_clone`). Call this first to avoid timeouts on the
+first generation request.
 
 ## Return Format
 
