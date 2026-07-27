@@ -10,6 +10,14 @@ All models run on the user's GPU — no cloud API calls.
 
 ## Available Tools
 
+### Generation Tools (`custom_voice`, `voice_design`, `voice_clone`)
+
+**IMPORTANT: Generation is non-blocking.** These tools return file paths immediately
+but audio is generated in the background. Files are NOT ready yet when the call returns.
+**Always use `check_job` to verify completion before playing, reading, or referencing files.**
+
+Lifecycle: `preload` (optional) → call generation tool → `check_job` until `"done"` → use files.
+
 ### `custom_voice`
 Generate speech using a preset voice (9 speakers across 10 languages).
 ```
@@ -18,7 +26,8 @@ language: string[]   — per line (e.g. "English", "Chinese", "Auto")
 speaker: string[]    — per line (use list_speakers to see options)
 instruct?: string[]  — optional style per line ("Angry", "Whispering", "Very happy")
 ```
-Returns: `{"files": ["/path/to/audio.wav", ...], "total": N}`
+Returns: `{"files": ["/path/to/audio.wav", ...], "total": N, "message": "..."}`
+The message confirms generation is in progress — files are not ready yet.
 
 ### `voice_design`
 Create a synthetic voice from a natural language description.
@@ -37,9 +46,29 @@ Clone any voice from a 3-second reference audio.
 ```
 text: string[]      — lines to speak in the cloned voice
 language: string[]  — per line
-ref_audio: string   — path or URL to reference audio file
+ref_audio: string   — path or URL to reference audio file (WAV, MP3, etc.)
 ref_text: string    — exact transcript of reference audio
 ```
+
+### `check_job`
+Check whether generated audio files are ready.
+```
+paths: string[] — file paths returned by custom_voice, voice_design, or voice_clone
+```
+Returns per-path status: `"done"` (file ready), `"pending"` (still generating),
+or `"error"` (generation failed with error message). Poll this after every generation
+call until all files are `"done"`.
+
+### `model_status`
+Check whether the model is loaded and ready for generation.
+Returns `{"loaded": true/false, "loading": true/false, "mode": "...", "size": "..."}`.
+
+### `preload`
+Preload a voice model into memory to avoid timeouts on first generation.
+```
+mode: string — "custom_voice" (default), "voice_design", or "voice_clone"
+```
+Returns immediately. Use `model_status` to check when loading is complete.
 
 ### `list_speakers`
 Returns available preset speakers with gender, description, and native language.
@@ -92,19 +121,25 @@ tone, personality). Here are the available profiles by category:
 
 ## Best Practices
 
-1. **English is default**: When language is unspecified, default to "English".
+1. **Always check completion**: Generation is non-blocking. After every `custom_voice`,
+   `voice_design`, or `voice_clone` call, use `check_job` with the returned file paths
+   to verify files are `"done"` before playing or reading them. Never assume files
+   are ready on return.
+2. **Preload for first call**: Call `preload` before the first generation to avoid
+   timeouts. Check `model_status` to confirm the model is loaded.
+3. **English is default**: When language is unspecified, default to "English".
    Use `list_profiles` to find the right English profile for the context.
-2. **Pick profiles by tags**: Profiles have tags like `male/female`, `young/adult/elder`,
+4. **Pick profiles by tags**: Profiles have tags like `male/female`, `young/adult/elder`,
    `formal/casual`, `calm/energetic`. Match the tag to the scenario.
-3. **No female English speakers available**: The two English speakers (Ryan, Aiden)
+5. **No female English speakers available**: The two English speakers (Ryan, Aiden)
    are both male. For female English voices, use `voice_design` (1.7B) or `voice_clone`.
-4. **Model size**: Use 0.6B for quick TTS. Use 1.7B for `voice_design` or higher quality.
-5. **Keep batches under ~10 lines** for responsiveness.
-6. **Voice clone reference**: 3-5 seconds of clean audio. Include the exact transcript.
-7. **First call is slow**: Model downloads and loads on first use (~30s).
+6. **Model size**: Use 0.6B for quick TTS. Use 1.7B for `voice_design` or higher quality.
+7. **Keep batches under ~10 lines** for responsiveness.
+8. **Voice clone reference**: 3-5 seconds of clean audio. Include the exact transcript.
+9. **First call is slow**: Model downloads and loads on first use (~30s).
    Subsequent calls are ~1-3s per sentence.
-8. **Output handling**: Files go to `RESONA_OUTPUT_DIR`. Reference returned paths
-   when telling users where audio is saved.
+10. **Output handling**: Files go to `RESONA_OUTPUT_DIR`. Reference returned paths
+    when telling users where audio is saved.
 
 ## Environment Configuration
 

@@ -327,7 +327,15 @@ async def call_tool(name: str, arguments: dict):
 
         return [TextContent(
             type="text",
-            text=json.dumps({"files": files, "total": len(files)}, indent=2),
+            text=json.dumps({
+                "files": files,
+                "total": len(files),
+                "message": (
+                    "Generation started in the background. "
+                    "Files are NOT ready yet — use check_job with the file paths "
+                    "to wait until status is 'done' before playing or using them."
+                ),
+            }, indent=2),
         )]
 
     except Exception as e:
