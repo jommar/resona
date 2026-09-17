@@ -273,6 +273,7 @@ async def call_tool(name: str, arguments: dict):
                 "loading": manager.is_loading,
                 "mode": manager.current_mode,
                 "size": manager.model_size,
+                "idle_after_seconds": manager.idle_seconds,
             }, indent=2))]
 
         if name == "preload":

@@ -91,6 +91,82 @@ is on your PATH. Add to your MCP client config:
 If instead you cloned the repo and used `uv sync`, use `uv run resona` as
 the command path in both configs above.
 
+#### Persistent Server
+
+Each MCP client session spawns its own Resona process, loading the ~1.7B
+model into GPU memory multiple times. Run Resona as a persistent SSE server
+to share the model across sessions:
+
+```bash
+resona --sse --host 127.0.0.1 --port 9090
+```
+
+Or use the bundled launcher (checks for an existing instance first):
+
+```bash
+scripts/resona-server
+```
+
+Then connect remotely instead of spawning a subprocess:
+
+**OpenCode** (`~/.config/opencode/opencode.json`):
+
+```json
+{
+  "mcp": {
+    "resona": {
+      "type": "remote",
+      "url": "http://127.0.0.1:9090/sse",
+      "enabled": true
+    }
+  }
+}
+```
+
+**Claude Desktop** (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "resona": {
+      "type": "sse",
+      "url": "http://127.0.0.1:9090/sse"
+    }
+  }
+}
+```
+
+**Systemd user service** (auto-start on login):
+
+Create `~/.config/systemd/user/resona.service`:
+
+```ini
+[Unit]
+Description=Resona TTS MCP server
+After=network.target
+
+[Service]
+Type=simple
+Environment=RESONA_DEVICE=cuda:0
+Environment=RESONA_MODEL_SIZE=1.7B
+Environment=RESONA_OUTPUT_DIR=/tmp/resona
+Environment=RESONA_TORCH_COMPILE=1
+ExecStart=%h/.local/bin/resona --sse
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Enable and start:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now resona
+```
+
+Check status: `systemctl --user status resona`
+
 ### Install the Skill (optional)
 
 For AI assistants like Claude Code or OpenCode, install the skill so the
@@ -133,6 +209,8 @@ If the model hasn't downloaded yet, the first generation call will download
 | `RESONA_ATTN_IMPL` | auto | Override attention implementation (`flash_attention_2`, `sdpa`, `eager`) |
 | `RESONA_NORMALIZE` | `1` | RMS volume normalization on output audio |
 | `RESONA_TRIM_SILENCE` | `1` | Trim leading/trailing silence from output audio |
+| `RESONA_MAX_IDLE_SECONDS` | `30` | Unload the model from VRAM after this many seconds idle (0 = keep loaded) |
+| `RESONA_IDLE_CHECK_MS` | `5000` | How often the idle-unload timer checks |
 
 ## Tools
 

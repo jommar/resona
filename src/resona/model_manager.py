@@ -4,6 +4,7 @@ import os
 import tempfile
 import logging
 import threading
+import time
 import wave
 import struct
 from contextlib import redirect_stdout, redirect_stderr
@@ -35,6 +36,8 @@ _RESONA_COMPILE = os.environ.get("RESONA_TORCH_COMPILE", "").lower() in ("1", "t
 _RESONA_COMPILE_MODE = os.environ.get("RESONA_COMPILE_MODE", "reduce-overhead")
 _RESONA_NORMALIZE = os.environ.get("RESONA_NORMALIZE", "1").lower() in ("1", "true", "yes")
 _RESONA_TRIM_SILENCE = os.environ.get("RESONA_TRIM_SILENCE", "1").lower() in ("1", "true", "yes")
+_RESONA_MAX_IDLE = float(os.environ.get("RESONA_MAX_IDLE_SECONDS", "30"))
+_RESONA_IDLE_CHECK_MS = float(os.environ.get("RESONA_IDLE_CHECK_MS", "5000"))
 
 
 def _detect_attn_impl():
@@ -188,6 +191,13 @@ class ModelManager:
         self._output_dir = Path(
             os.environ.get("RESONA_OUTPUT_DIR", str(Path.cwd() / "output"))
         )
+        self._last_use = time.monotonic()
+        if _RESONA_MAX_IDLE > 0:
+            threading.Thread(target=self._idle_monitor, name="resona-idle-unload", daemon=True).start()
+            logger.info(
+                "Idle unload enabled: unloading after %.0fs idle (check every %.0fms)",
+                _RESONA_MAX_IDLE, _RESONA_IDLE_CHECK_MS,
+            )
 
     @property
     def output_dir(self) -> Path:
@@ -209,6 +219,36 @@ class ModelManager:
     @property
     def model_size(self) -> str:
         return self._size
+
+    @property
+    def idle_seconds(self) -> float:
+        return _RESONA_MAX_IDLE
+
+    def _touch(self):
+        self._last_use = time.monotonic()
+
+    def _unload(self):
+        with self._lock:
+            if self._model is None and not self._loaded:
+                return
+            self._model = None
+            self._current_mode = None
+            self._loaded = False
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            logger.info("Model unloaded after %.0fs idle", _RESONA_MAX_IDLE)
+
+    def _idle_monitor(self):
+        while True:
+            time.sleep(_RESONA_IDLE_CHECK_MS / 1000.0)
+            if self._loading:
+                continue
+            if self._loaded and time.monotonic() - self._last_use >= _RESONA_MAX_IDLE:
+                self._unload()
 
     def _get_model_path(self, mode: str) -> str:
         models = MODEL_MAP.get(self._size, {})
@@ -327,6 +367,7 @@ class ModelManager:
             logger.warning("Warmup skipped: %s", exc)
 
     def get_model(self, mode: str):
+        self._touch()
         with self._lock:
             if self._current_mode != mode:
                 if self._model is not None:

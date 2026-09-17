@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOST="${RESONA_HOST:-127.0.0.1}"
+PORT="${RESONA_PORT:-9090}"
+
+PID=$(lsof -ti ":$PORT" -sTCP:LISTEN 2>/dev/null || true)
+if [ -n "$PID" ]; then
+  echo "Killing existing Resona (PID $PID) ..."
+  kill "$PID"
+  sleep 1
+fi
+
+echo "Starting Resona on $HOST:$PORT ..."
+nohup resona --sse --host "$HOST" --port "$PORT" > /dev/null 2>&1 &
+disown
+echo "PID: $!"

@@ -148,3 +148,5 @@ tone, personality). Here are the available profiles by category:
 | RESONA_DEVICE | cuda:0 | GPU device for inference |
 | RESONA_MODEL_SIZE | 1.7B | Model size: 1.7B or 0.6B |
 | RESONA_OUTPUT_DIR | ./output | Where audio files are saved |
+| RESONA_MAX_IDLE_SECONDS | 30 | Unload the model from VRAM after this many seconds idle (0 = keep loaded) |
+| RESONA_IDLE_CHECK_MS | 5000 | How often the idle-unload timer checks |
