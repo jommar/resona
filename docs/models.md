@@ -24,6 +24,12 @@ You can override the model ID or point to a local directory with environment var
 - Does not work with unrelated TTS architectures (such as Kokoro, Chatterbox, or XTTS).
 - The model-size check runs before reading the path override, so `RESONA_MODEL_VOICE_DESIGN_PATH` still requires `RESONA_MODEL_SIZE=1.7B`.
 
+## Concurrency, VRAM Lifecycle & Compatibility
+
+- **Serialized GPU inference:** `ModelManager` serializes concurrent model executions so simultaneous requests never race on GPU memory or RNG state (enabling deterministic `--seed` runs), while `/health`, `/api/status`, and non-blocking `unload` remain responsive.
+- **VRAM unloading:** Models unload automatically after `RESONA_MAX_IDLE_SECONDS` (default `30`s in server mode; disabled in local CLI mode) or on demand via `resona unload`, MCP `unload`, or `POST /api/unload` when idle.
+- **Saved voice size compatibility:** Saved voice clone prompts (`prompt.safetensors`) store speaker embeddings whose dimensions depend on `model_size`. A voice saved with `1.7B` cannot be loaded on `0.6B` (and vice versa) — Resona raises a `ValueError` on mismatch.
+
 ## Where Models Are Stored on Disk
 
 Models are downloaded automatically from HuggingFace Hub on first use and stored in the standard HuggingFace cache directory:

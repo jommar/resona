@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -100,14 +103,127 @@ class TestConfigAndCatalog:
             for p in dramatic_en.values()
         )
 
+    def test_user_profiles_toml_json_merge_and_validation(self, monkeypatch, tmp_path: Path):
+        from resona.catalog import filter_profiles, load_all_profiles, resolve_profile
+        from resona.config import ResonaConfig
+        from resona.model_manager import ModelManager
+
+        toml_file = tmp_path / "profiles.toml"
+        toml_file.write_text(
+            '[custom_host]\n'
+            'speaker = "Ryan"\n'
+            'language = "English"\n'
+            'instruct = "Warm host"\n'
+            'tags = ["custom"]\n'
+            '\n'
+            '[narrator]\n'
+            'speaker = "Aiden"\n'
+            'language = "English"\n'
+            'instruct = "Custom narrator"\n'
+            'tags = ["dramatic", "custom"]\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("RESONA_PROFILES_FILE", str(toml_file))
+
+        loaded = load_all_profiles()
+        assert "custom_host" in loaded
+        assert loaded["custom_host"]["speaker"] == "Ryan"
+        assert loaded["custom_host"]["language"] == "English"
+        assert loaded["custom_host"]["instruct"] == "Warm host"
+        assert loaded["custom_host"]["tags"] == ["custom"]
+        assert loaded["narrator"]["speaker"] == "Aiden"
+        assert "sichuan_local" in loaded
+
+        resolved_custom = resolve_profile("custom_host")
+        assert resolved_custom["speaker"] == "Ryan"
+        assert resolved_custom["instruct"] == "Warm host"
+        assert resolve_profile("narrator")["speaker"] == "Aiden"
+
+        filtered_custom = filter_profiles(tag="custom")
+        assert "custom_host" in filtered_custom
+        assert "narrator" in filtered_custom
+        assert filtered_custom["narrator"]["speaker"] == "Aiden"
+
+        cfg = ResonaConfig.from_env(
+            device="cpu",
+            output_dir=tmp_path / "out",
+            max_idle_seconds=0.0,
+            warmup=False,
+        )
+        manager = ModelManager(config=cfg, enable_idle_unload=False)
+        manager_profiles = manager.get_profiles()
+        assert "custom_host" in manager_profiles
+        assert manager_profiles["narrator"]["speaker"] == "Aiden"
+        assert "sichuan_local" in manager_profiles
+
+        json_file = tmp_path / "profiles.json"
+        json_file.write_text(
+            json.dumps(
+                {
+                    "json_host": {
+                        "speaker": "Serena",
+                        "language": "English",
+                        "instruct": "Calm host",
+                        "tags": ["json"],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("RESONA_PROFILES_FILE", str(json_file))
+
+        json_loaded = load_all_profiles()
+        assert "json_host" in json_loaded
+        assert json_loaded["json_host"]["speaker"] == "Serena"
+        assert json_loaded["narrator"]["speaker"] == "Ryan"
+        assert resolve_profile("json_host")["instruct"] == "Calm host"
+
+        bad_speaker_file = tmp_path / "bad_speaker.toml"
+        bad_speaker_file.write_text(
+            '[bad_one]\n'
+            'speaker = "NonExistentSpeaker"\n'
+            'language = "English"\n'
+            'instruct = "Invalid"\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("RESONA_PROFILES_FILE", str(bad_speaker_file))
+        with pytest.raises(ValueError):
+            load_all_profiles()
+
+        bad_lang_file = tmp_path / "bad_lang.toml"
+        bad_lang_file.write_text(
+            '[bad_two]\n'
+            'speaker = "Ryan"\n'
+            'language = "Klingon"\n'
+            'instruct = "Invalid"\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("RESONA_PROFILES_FILE", str(bad_lang_file))
+        with pytest.raises(ValueError):
+            load_all_profiles()
+
+    def test_pyproject_declares_direct_dependencies(self):
+        pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        with pyproject_path.open("rb") as fh:
+            data = tomllib.load(fh)
+
+        dependencies = data["project"]["dependencies"]
+        declared = {
+            re.split(r"[<>=!~;\s\[]", dep.strip(), maxsplit=1)[0].lower()
+            for dep in dependencies
+        }
+        assert "httpx" in declared
+        assert "safetensors" in declared
+
 
 class TestImportGuards:
-    def _run_subprocess_check(self, code: str) -> dict:
+    def _run_subprocess_check(self, code: str, env: dict[str, str] | None = None) -> dict:
         proc = subprocess.run(
             [sys.executable, "-c", code],
             capture_output=True,
             text=True,
             check=False,
+            env=env,
         )
         assert proc.returncode == 0, f"Subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
         return json.loads(proc.stdout)
@@ -154,4 +270,40 @@ class TestImportGuards:
         result = self._run_subprocess_check(script)
         assert result["has_ryan"] is True
         assert result["threads"] == ["MainThread"]
+        assert result["heavy"] == []
+
+    def test_catalog_fast_path_no_heavy_imports(self, tmp_path: Path):
+        profiles_toml = tmp_path / "profiles.toml"
+        profiles_toml.write_text(
+            '[fast_profile]\n'
+            'speaker = "Ryan"\n'
+            'language = "English"\n'
+            'instruct = "Crisp fast-path voice"\n'
+            'tags = ["fast"]\n',
+            encoding="utf-8",
+        )
+        script = "\n".join([
+            "import io, json, sys",
+            "from contextlib import redirect_stdout",
+            "import resona.catalog",
+            "loaded_profiles = resona.catalog.load_all_profiles()",
+            "from resona.cli import main",
+            "buf = io.StringIO()",
+            "sys.argv = ['resona', 'profiles', '--json']",
+            "try:",
+            "    with redirect_stdout(buf):",
+            "        main(['profiles', '--json'])",
+            "except SystemExit as e:",
+            "    assert e.code in (0, None), e.code",
+            "payload = json.loads(buf.getvalue())",
+            "print(json.dumps({",
+            "    'has_in_loader': 'fast_profile' in loaded_profiles,",
+            "    'has_in_cli': 'fast_profile' in payload,",
+            "    'heavy': [m for m in ('torch', 'numpy') if m in sys.modules],",
+            "}))",
+        ])
+        env = {**os.environ, "RESONA_PROFILES_FILE": str(profiles_toml)}
+        result = self._run_subprocess_check(script, env=env)
+        assert result["has_in_loader"] is True
+        assert result["has_in_cli"] is True
         assert result["heavy"] == []

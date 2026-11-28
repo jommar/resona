@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Optional
 
 
 def _parse_bool(value: str) -> bool:
     return value.strip().lower() in ("1", "true", "yes")
+
+
+def _default_voices_dir() -> Path:
+    return Path.home() / ".config" / "resona" / "voices"
 
 
 @dataclass
@@ -25,6 +29,8 @@ class ResonaConfig:
     idle_check_ms: float = 5000.0
     attn_impl: Optional[str] = None
     warmup: bool = True
+    voices_dir: Path = field(default_factory=_default_voices_dir)
+    profiles_file: Optional[Path] = None
 
     @classmethod
     def from_env(cls, **overrides: Any) -> "ResonaConfig":
@@ -34,6 +40,8 @@ class ResonaConfig:
             raise TypeError(f"Unknown config override(s): {sorted(unknown)}")
 
         attn_env = os.environ.get("RESONA_ATTN_IMPL", "").strip()
+        voices_env = os.environ.get("RESONA_VOICES_DIR", "").strip()
+        profiles_env = os.environ.get("RESONA_PROFILES_FILE", "").strip()
         values: dict[str, Any] = {
             "model_size": os.environ.get("RESONA_MODEL_SIZE", "1.7B"),
             "device": os.environ.get("RESONA_DEVICE", "cuda:0"),
@@ -48,6 +56,12 @@ class ResonaConfig:
             "idle_check_ms": float(os.environ.get("RESONA_IDLE_CHECK_MS", "5000")),
             "attn_impl": attn_env or None,
             "warmup": _parse_bool(os.environ.get("RESONA_WARMUP", "1")),
+            "voices_dir": (
+                Path(voices_env).expanduser() if voices_env else _default_voices_dir()
+            ),
+            "profiles_file": (
+                Path(profiles_env).expanduser() if profiles_env else None
+            ),
         }
 
         for key, value in overrides.items():
@@ -55,6 +69,8 @@ class ResonaConfig:
                 continue
             if key == "output_dir":
                 values[key] = Path(value)
+            elif key in ("voices_dir", "profiles_file"):
+                values[key] = Path(value).expanduser()
             elif key in ("max_idle_seconds", "idle_check_ms"):
                 values[key] = float(value)
             else:

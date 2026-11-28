@@ -167,6 +167,152 @@ class TestModelManager:
         assert len(normalized_only) == len(raw)
         assert float(np.sqrt(np.mean(normalized_only ** 2))) == pytest.approx(0.1, rel=1e-2)
 
+    def test_serializes_same_mode_inference_without_blocking_status(
+        self, monkeypatch, tmp_path: Path
+    ):
+        from starlette.testclient import TestClient
+
+        from resona.config import ResonaConfig
+        from resona.engine import JobStore, ResonaEngine
+        from resona.http_api import create_http_app
+        from resona.model_manager import ModelManager
+
+        fake_qwen = types.SimpleNamespace(
+            Qwen3TTSModel=types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTTSModel())
+        )
+        monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+
+        cfg = ResonaConfig.from_env(
+            device="cpu",
+            output_dir=tmp_path / "out",
+            max_idle_seconds=0.0,
+            warmup=False,
+        )
+        manager = ModelManager(config=cfg, enable_idle_unload=False)
+        engine = ResonaEngine(manager, config=cfg)
+        store = JobStore(engine, start_cleanup=False)
+        app = create_http_app(engine=engine, job_store=store)
+        client = TestClient(app)
+
+        state_lock = threading.Lock()
+        active = 0
+        max_active = 0
+        events: list[str] = []
+        errors: list[BaseException] = []
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        second_entered = threading.Event()
+
+        def first_worker():
+            nonlocal active, max_active
+            try:
+                with manager.use_model("custom_voice"):
+                    with state_lock:
+                        active += 1
+                        max_active = max(max_active, active)
+                        events.append("first_enter")
+                    first_entered.set()
+                    release_first.wait(timeout=5.0)
+                    with state_lock:
+                        events.append("first_exit")
+                        active -= 1
+            except BaseException as exc:
+                errors.append(exc)
+
+        def second_worker():
+            nonlocal active, max_active
+            try:
+                with manager.use_model("custom_voice"):
+                    with state_lock:
+                        active += 1
+                        max_active = max(max_active, active)
+                        events.append("second_enter")
+                    second_entered.set()
+                    with state_lock:
+                        events.append("second_exit")
+                        active -= 1
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=first_worker, daemon=True)
+        t2 = threading.Thread(target=second_worker, daemon=True)
+        t1.start()
+        try:
+            assert first_entered.wait(timeout=5.0)
+            t2.start()
+
+            second_entered_early = second_entered.wait(timeout=0.15)
+            health_resp = client.get("/health")
+            status_resp = client.get("/api/status")
+        finally:
+            release_first.set()
+            t1.join(timeout=5.0)
+            if t2.is_alive():
+                t2.join(timeout=5.0)
+
+        assert errors == [], f"Unexpected thread errors: {errors!r}"
+        assert health_resp.status_code == 200
+        assert health_resp.json()["status"] == "ok"
+        assert status_resp.status_code == 200
+        assert status_resp.json()["loaded"] is True
+        assert status_resp.json()["mode"] == "custom_voice"
+        assert not second_entered_early, "Second inference entered while first still held the model lease"
+        assert max_active == 1
+        assert events == ["first_enter", "first_exit", "second_enter", "second_exit"]
+
+    def test_unload_idle_already_unloaded_and_busy(self, monkeypatch, tmp_path: Path):
+        from resona.config import ResonaConfig
+        from resona.model_manager import ModelManager
+
+        fake_qwen = types.SimpleNamespace(
+            Qwen3TTSModel=types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTTSModel())
+        )
+        monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+
+        cfg = ResonaConfig.from_env(
+            device="cpu",
+            output_dir=tmp_path / "out",
+            max_idle_seconds=0.0,
+            warmup=False,
+        )
+        manager = ModelManager(config=cfg, enable_idle_unload=False)
+
+        with manager.use_model("custom_voice"):
+            assert manager.is_loaded is True
+
+        unloaded = manager.unload()
+        assert unloaded == {"status": "unloaded", "previous_mode": "custom_voice"}
+        assert manager.is_loaded is False
+
+        already = manager.unload()
+        assert already == {"status": "already_unloaded"}
+
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        def hold_inference():
+            try:
+                with manager.use_model("custom_voice"):
+                    entered.set()
+                    release.wait(timeout=5.0)
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=hold_inference, daemon=True)
+        worker.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            busy = manager.unload()
+            assert busy["status"] == "busy"
+            assert busy["active_inferences"] >= 1
+            assert manager.is_loaded is True
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+
+        assert errors == [], f"Unexpected thread errors: {errors!r}"
+
 
 class TestSuppressNoise:
     def test_concurrent_threads_restore_streams_without_closed_file_errors(self):

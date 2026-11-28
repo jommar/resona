@@ -46,6 +46,28 @@ class FakeTTSModel:
     def generate_voice_clone(self, **kwargs):
         return self._run("generate_voice_clone", kwargs)
 
+    def create_voice_clone_prompt(self, **kwargs):
+        import torch
+        from qwen_tts.inference.qwen3_tts_model import VoiceClonePromptItem
+
+        self.calls.append(("create_voice_clone_prompt", dict(kwargs)))
+        if self.delay_s > 0:
+            time.sleep(self.delay_s)
+        if self.fail_with is not None:
+            raise self.fail_with
+        x_vec_only = bool(kwargs.get("x_vector_only_mode", False))
+        ref_code = None if x_vec_only else torch.arange(8, dtype=torch.long).reshape(1, 8)
+        ref_spk = torch.linspace(0.1, 1.6, 16, dtype=torch.float32).reshape(1, 16)
+        return [
+            VoiceClonePromptItem(
+                ref_code=ref_code,
+                ref_spk_embedding=ref_spk,
+                x_vector_only_mode=x_vec_only,
+                icl_mode=not x_vec_only,
+                ref_text=kwargs.get("ref_text"),
+            )
+        ]
+
 
 class FakeModelManager:
     """In-memory ModelManager stand-in with no GPU or weight loading."""
@@ -56,6 +78,8 @@ class FakeModelManager:
         self.config = config
         self._loaded = False
         self._loading = False
+        self._active_inferences = 0
+        self._lock = threading.Lock()
         self._current_mode: str | None = None
         self._size = getattr(config, "model_size", "1.7B") if config is not None else "1.7B"
         self._idle_seconds = getattr(config, "max_idle_seconds", 30.0) if config is not None else 30.0
@@ -89,10 +113,16 @@ class FakeModelManager:
 
     @contextlib.contextmanager
     def use_model(self, mode: str):
-        self.used_modes.append(mode)
-        self._current_mode = mode
-        self._loaded = True
-        yield self._model
+        with self._lock:
+            self.used_modes.append(mode)
+            self._current_mode = mode
+            self._loaded = True
+            self._active_inferences += 1
+        try:
+            yield self._model
+        finally:
+            with self._lock:
+                self._active_inferences -= 1
 
     def get_model(self, mode: str):
         self.used_modes.append(mode)
@@ -105,6 +135,22 @@ class FakeModelManager:
         self._current_mode = mode
         self._loaded = True
         return self._model
+
+    def unload(self) -> dict[str, Any]:
+        with self._lock:
+            if self._loading or self._active_inferences > 0:
+                return {
+                    "status": "busy",
+                    "mode": self._current_mode,
+                    "loading": self._loading,
+                    "active_inferences": self._active_inferences,
+                }
+            if not self._loaded:
+                return {"status": "already_unloaded"}
+            previous = self._current_mode
+            self._loaded = False
+            self._current_mode = None
+            return {"status": "unloaded", "previous_mode": previous}
 
 
 def write_test_wav(path: Path, duration_s: float = 0.1, sample_rate: int = 16000) -> Path:

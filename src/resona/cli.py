@@ -24,6 +24,12 @@ app = typer.Typer(
     help="Resona — Qwen3-TTS command-line interface and MCP server.",
     no_args_is_help=True,
 )
+voices_app = typer.Typer(
+    name="voices",
+    help="Manage saved voice clone prompts.",
+    no_args_is_help=True,
+)
+app.add_typer(voices_app, name="voices")
 
 _AUDIO_PLAYERS = ("pw-play", "paplay", "aplay", "ffplay", "afplay")
 
@@ -275,11 +281,22 @@ def _run_generation(
             _play_files(files)
         return
 
+    if device is not None:
+        _fail("--device cannot be used with --server (server-process setting; use --local to override locally).")
+    if model_size is not None:
+        _fail("--model-size cannot be used with --server (server-process setting; use --local to override locally).")
+
+    payload = dict(args)
+    if no_normalize:
+        payload["normalize"] = False
+    if no_trim:
+        payload["trim_silence"] = False
+
     import httpx
 
     try:
         with httpx.Client(timeout=300.0) as client:
-            resp = client.post(f"{target_server}/api/generate/{mode}", json=args)
+            resp = client.post(f"{target_server}/api/generate/{mode}", json=payload)
             if resp.status_code >= 400:
                 _fail(f"Server rejected generation: {_extract_error_detail(resp)}")
             submitted = resp.json()
@@ -315,6 +332,46 @@ def _run_generation(
         _play_files(files)
 
 
+def _apply_generation_options(
+    args: dict[str, Any],
+    *,
+    seed: Optional[int],
+    temperature: Optional[float],
+    top_p: Optional[float],
+    top_k: Optional[int],
+    repetition_penalty: Optional[float],
+    max_new_tokens: Optional[int],
+    chunk: bool,
+    max_chars: Optional[int],
+    concat: Optional[bool],
+    pause_ms: Optional[int],
+    audio_format: Optional[str],
+) -> dict[str, Any]:
+    if seed is not None:
+        args["seed"] = seed
+    if temperature is not None:
+        args["temperature"] = temperature
+    if top_p is not None:
+        args["top_p"] = top_p
+    if top_k is not None:
+        args["top_k"] = top_k
+    if repetition_penalty is not None:
+        args["repetition_penalty"] = repetition_penalty
+    if max_new_tokens is not None:
+        args["max_new_tokens"] = max_new_tokens
+    if chunk:
+        args["chunk"] = True
+    if max_chars is not None:
+        args["max_chars"] = max_chars
+    if concat is not None:
+        args["concatenate"] = concat
+    if pause_ms is not None:
+        args["pause_ms"] = pause_ms
+    if audio_format is not None:
+        args["format"] = audio_format
+    return args
+
+
 def _build_speak_args(
     *,
     text: Optional[list[str]],
@@ -326,10 +383,11 @@ def _build_speak_args(
     batch_json: Optional[Path],
     out: Optional[Path],
     output_dir: Optional[Path],
+    allow_multi_out: bool = False,
 ) -> dict[str, Any]:
     if batch_json is not None:
         items = _load_batch_json(batch_json)
-        if out is not None and len(items) > 1:
+        if out is not None and len(items) > 1 and not allow_multi_out:
             _fail("-o/--out cannot be used with multiple utterances; use -d/--output-dir instead.")
 
         texts: list[str] = []
@@ -368,7 +426,7 @@ def _build_speak_args(
             args["instruct"] = instructs
     else:
         texts = _load_texts(text, file_path)
-        if out is not None and len(texts) > 1:
+        if out is not None and len(texts) > 1 and not allow_multi_out:
             _fail("-o/--out cannot be used with multiple utterances; use -d/--output-dir instead.")
 
         args = {"text": texts}
@@ -401,10 +459,11 @@ def _build_design_args(
     batch_json: Optional[Path],
     out: Optional[Path],
     output_dir: Optional[Path],
+    allow_multi_out: bool = False,
 ) -> dict[str, Any]:
     if batch_json is not None:
         items = _load_batch_json(batch_json)
-        if out is not None and len(items) > 1:
+        if out is not None and len(items) > 1 and not allow_multi_out:
             _fail("-o/--out cannot be used with multiple utterances; use -d/--output-dir instead.")
 
         texts: list[str] = []
@@ -429,7 +488,7 @@ def _build_design_args(
         if not instruct:
             _fail("-i/--instruct is required for voice design unless --batch-json is used.")
         texts = _load_texts(text, file_path)
-        if out is not None and len(texts) > 1:
+        if out is not None and len(texts) > 1 and not allow_multi_out:
             _fail("-o/--out cannot be used with multiple utterances; use -d/--output-dir instead.")
         args = {
             "text": texts,
@@ -447,15 +506,21 @@ def _build_design_args(
 def _build_clone_args(
     *,
     text: Optional[list[str]],
+    voice: Optional[str],
     ref_audio: Optional[Path],
     ref_text: Optional[str],
     ref_text_file: Optional[Path],
+    x_vector_only: bool,
     language: str,
     file_path: Optional[Path],
     batch_json: Optional[Path],
     out: Optional[Path],
     output_dir: Optional[Path],
+    allow_multi_out: bool = False,
 ) -> dict[str, Any]:
+    if voice and ref_audio is not None:
+        _fail("Cannot specify both --voice and --ref-audio.")
+
     resolved_ref_text = ref_text
     if ref_text_file is not None:
         if not ref_text_file.exists():
@@ -464,49 +529,80 @@ def _build_clone_args(
 
     if batch_json is not None:
         items = _load_batch_json(batch_json)
-        if out is not None and len(items) > 1:
+        if out is not None and len(items) > 1 and not allow_multi_out:
             _fail("-o/--out cannot be used with multiple utterances; use -d/--output-dir instead.")
 
         texts: list[str] = []
         languages: list[str] = []
+        chosen_voice = voice
         chosen_ref_audio = str(ref_audio) if ref_audio is not None else None
         chosen_ref_text = resolved_ref_text
+        chosen_x_vector_only = x_vector_only
 
         for idx, item in enumerate(items):
             if "text" not in item or not str(item["text"]).strip():
                 _fail(f"Batch item {idx} is missing required 'text' field.")
             texts.append(str(item["text"]))
             languages.append(item.get("language") or language)
+            if chosen_voice is None and item.get("voice"):
+                chosen_voice = str(item["voice"])
             if chosen_ref_audio is None and item.get("ref_audio"):
                 chosen_ref_audio = str(item["ref_audio"])
             if chosen_ref_text is None and item.get("ref_text"):
                 chosen_ref_text = str(item["ref_text"])
+            if not chosen_x_vector_only and item.get("x_vector_only_mode") is True:
+                chosen_x_vector_only = True
 
-        if not chosen_ref_audio:
-            _fail("--ref-audio is required for voice cloning.")
-        if not chosen_ref_text:
-            _fail("--ref-text or --ref-text-file is required for voice cloning.")
+        if chosen_voice and chosen_ref_audio:
+            _fail("Cannot specify both --voice and --ref-audio.")
 
         args: dict[str, Any] = {
             "text": texts,
             "language": languages,
-            "ref_audio": chosen_ref_audio,
-            "ref_text": chosen_ref_text,
         }
+        if chosen_voice:
+            args["voice"] = chosen_voice
+        else:
+            if not chosen_ref_audio:
+                _fail("--ref-audio (or --voice) is required for voice cloning.")
+            args["ref_audio"] = chosen_ref_audio
+            if chosen_x_vector_only:
+                args["x_vector_only_mode"] = True
+                if chosen_ref_text:
+                    args["ref_text"] = chosen_ref_text
+            else:
+                if not chosen_ref_text:
+                    _fail(
+                        "--ref-text or --ref-text-file is required for voice cloning "
+                        "(unless --x-vector-only is set)."
+                    )
+                args["ref_text"] = chosen_ref_text
     else:
-        if ref_audio is None:
-            _fail("--ref-audio is required for voice cloning.")
-        if not resolved_ref_text:
-            _fail("--ref-text or --ref-text-file is required for voice cloning.")
         texts = _load_texts(text, file_path)
-        if out is not None and len(texts) > 1:
+        if out is not None and len(texts) > 1 and not allow_multi_out:
             _fail("-o/--out cannot be used with multiple utterances; use -d/--output-dir instead.")
+
         args = {
             "text": texts,
             "language": [language] * len(texts),
-            "ref_audio": str(ref_audio),
-            "ref_text": resolved_ref_text,
         }
+        if voice:
+            args["voice"] = voice
+        else:
+            if ref_audio is None:
+                _fail("--ref-audio (or --voice) is required for voice cloning.")
+            args["ref_audio"] = str(ref_audio)
+            if x_vector_only:
+                args["x_vector_only_mode"] = True
+                if resolved_ref_text:
+                    args["ref_text"] = resolved_ref_text
+            else:
+                if not resolved_ref_text:
+                    _fail(
+                        "--ref-text or --ref-text-file is required for voice cloning "
+                        "(unless --x-vector-only is set)."
+                    )
+                args["ref_text"] = resolved_ref_text
 
     if out is not None:
         args["out_path"] = str(out)
@@ -534,8 +630,24 @@ def speak(
     instruct: Optional[str] = typer.Option(None, "-i", "--instruct", help="Style/emotion instruction."),
     file: Optional[Path] = typer.Option(None, "-f", "--file", help="Read utterances from file (one per line)."),
     batch_json: Optional[Path] = typer.Option(None, "--batch-json", help="JSON array of utterance dicts."),
-    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Exact output WAV path (single utterance)."),
+    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Exact output audio path (single utterance or concatenated)."),
     output_dir: Optional[Path] = typer.Option(None, "-d", "--output-dir", help="Output directory."),
+    audio_format: Optional[str] = typer.Option(None, "--format", help="Output audio format: wav, flac, ogg, mp3, opus."),
+    seed: Optional[int] = typer.Option(None, "--seed", help="Random seed for reproducible generation."),
+    temperature: Optional[float] = typer.Option(None, "--temperature", help="Sampling temperature (0 for greedy decoding)."),
+    top_p: Optional[float] = typer.Option(None, "--top-p", help="Nucleus sampling top-p in (0, 1]."),
+    top_k: Optional[int] = typer.Option(None, "--top-k", help="Top-k sampling cutoff (>= 0)."),
+    repetition_penalty: Optional[float] = typer.Option(None, "--repetition-penalty", help="Repetition penalty (> 0)."),
+    max_new_tokens: Optional[int] = typer.Option(None, "--max-new-tokens", help="Maximum generated audio tokens (>= 1)."),
+    chunk: bool = typer.Option(False, "--chunk", help="Split long text into smaller chunks before synthesis."),
+    max_chars: Optional[int] = typer.Option(None, "--max-chars", help="Maximum characters per chunk when --chunk is enabled."),
+    concat: Optional[bool] = typer.Option(
+        None,
+        "--concat/--no-concat",
+        "--concatenate/--no-concatenate",
+        help="Concatenate utterances/chunks into a single audio file.",
+    ),
+    pause_ms: Optional[int] = typer.Option(None, "--pause-ms", help="Silence pause in ms between concatenated clips."),
     server: Optional[str] = typer.Option(None, "--server", help="Delegate synthesis to a running Resona HTTP server."),
     local: bool = typer.Option(False, "--local", help="Force local in-process execution, ignoring RESONA_SERVER."),
     async_mode: bool = typer.Option(False, "--async", help="Return immediately after submitting to --server."),
@@ -544,10 +656,11 @@ def speak(
     model_size: Optional[ModelSize] = typer.Option(None, "--model-size", help="Model size override."),
     no_normalize: bool = typer.Option(False, "--no-normalize", help="Disable RMS audio normalization."),
     no_trim: bool = typer.Option(False, "--no-trim", help="Disable leading/trailing silence trimming."),
-    play: bool = typer.Option(False, "--play", help="Play generated WAV file(s) after synthesis."),
+    play: bool = typer.Option(False, "--play", help="Play generated audio file(s) after synthesis."),
     json_output: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
 ) -> None:
     """Synthesize speech using a built-in speaker or named voice profile."""
+    allow_multi_out = bool(chunk) if concat is None else concat
     args = _build_speak_args(
         text=text,
         profile=profile,
@@ -558,6 +671,21 @@ def speak(
         batch_json=batch_json,
         out=out,
         output_dir=output_dir,
+        allow_multi_out=allow_multi_out,
+    )
+    _apply_generation_options(
+        args,
+        seed=seed,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        repetition_penalty=repetition_penalty,
+        max_new_tokens=max_new_tokens,
+        chunk=chunk,
+        max_chars=max_chars,
+        concat=concat,
+        pause_ms=pause_ms,
+        audio_format=audio_format,
     )
     _run_generation(
         "custom_voice",
@@ -584,8 +712,24 @@ def design(
     language: str = typer.Option("English", "-l", "--language", help="Language (default: English)."),
     file: Optional[Path] = typer.Option(None, "-f", "--file", help="Read utterances from file (one per line)."),
     batch_json: Optional[Path] = typer.Option(None, "--batch-json", help="JSON array of utterance dicts."),
-    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Exact output WAV path (single utterance)."),
+    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Exact output audio path (single utterance or concatenated)."),
     output_dir: Optional[Path] = typer.Option(None, "-d", "--output-dir", help="Output directory."),
+    audio_format: Optional[str] = typer.Option(None, "--format", help="Output audio format: wav, flac, ogg, mp3, opus."),
+    seed: Optional[int] = typer.Option(None, "--seed", help="Random seed for reproducible generation."),
+    temperature: Optional[float] = typer.Option(None, "--temperature", help="Sampling temperature (0 for greedy decoding)."),
+    top_p: Optional[float] = typer.Option(None, "--top-p", help="Nucleus sampling top-p in (0, 1]."),
+    top_k: Optional[int] = typer.Option(None, "--top-k", help="Top-k sampling cutoff (>= 0)."),
+    repetition_penalty: Optional[float] = typer.Option(None, "--repetition-penalty", help="Repetition penalty (> 0)."),
+    max_new_tokens: Optional[int] = typer.Option(None, "--max-new-tokens", help="Maximum generated audio tokens (>= 1)."),
+    chunk: bool = typer.Option(False, "--chunk", help="Split long text into smaller chunks before synthesis."),
+    max_chars: Optional[int] = typer.Option(None, "--max-chars", help="Maximum characters per chunk when --chunk is enabled."),
+    concat: Optional[bool] = typer.Option(
+        None,
+        "--concat/--no-concat",
+        "--concatenate/--no-concatenate",
+        help="Concatenate utterances/chunks into a single audio file.",
+    ),
+    pause_ms: Optional[int] = typer.Option(None, "--pause-ms", help="Silence pause in ms between concatenated clips."),
     server: Optional[str] = typer.Option(None, "--server", help="Delegate synthesis to a running Resona HTTP server."),
     local: bool = typer.Option(False, "--local", help="Force local in-process execution, ignoring RESONA_SERVER."),
     async_mode: bool = typer.Option(False, "--async", help="Return immediately after submitting to --server."),
@@ -594,10 +738,11 @@ def design(
     model_size: Optional[ModelSize] = typer.Option(None, "--model-size", help="Model size override."),
     no_normalize: bool = typer.Option(False, "--no-normalize", help="Disable RMS audio normalization."),
     no_trim: bool = typer.Option(False, "--no-trim", help="Disable leading/trailing silence trimming."),
-    play: bool = typer.Option(False, "--play", help="Play generated WAV file(s) after synthesis."),
+    play: bool = typer.Option(False, "--play", help="Play generated audio file(s) after synthesis."),
     json_output: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
 ) -> None:
     """Synthesize speech using a natural-language voice description."""
+    allow_multi_out = bool(chunk) if concat is None else concat
     args = _build_design_args(
         text=text,
         instruct=instruct,
@@ -606,6 +751,21 @@ def design(
         batch_json=batch_json,
         out=out,
         output_dir=output_dir,
+        allow_multi_out=allow_multi_out,
+    )
+    _apply_generation_options(
+        args,
+        seed=seed,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        repetition_penalty=repetition_penalty,
+        max_new_tokens=max_new_tokens,
+        chunk=chunk,
+        max_chars=max_chars,
+        concat=concat,
+        pause_ms=pause_ms,
+        audio_format=audio_format,
     )
     _run_generation(
         "voice_design",
@@ -628,14 +788,32 @@ def design(
 @app.command("voice-clone", hidden=True)
 def clone(
     text: Optional[list[str]] = typer.Argument(None, help="Text(s) to synthesize, or '-' for stdin."),
-    ref_audio: Optional[Path] = typer.Option(None, "--ref-audio", help="Reference audio WAV file path."),
+    voice: Optional[str] = typer.Option(None, "--voice", help="Saved voice name to use instead of --ref-audio."),
+    ref_audio: Optional[Path] = typer.Option(None, "--ref-audio", help="Reference audio file path."),
     ref_text: Optional[str] = typer.Option(None, "--ref-text", help="Transcript of the reference audio."),
     ref_text_file: Optional[Path] = typer.Option(None, "--ref-text-file", help="File containing the reference transcript."),
+    x_vector_only: bool = typer.Option(False, "--x-vector-only", help="Clone using speaker embedding only (no --ref-text required)."),
     language: str = typer.Option("English", "-l", "--language", help="Language (default: English)."),
     file: Optional[Path] = typer.Option(None, "-f", "--file", help="Read utterances from file (one per line)."),
     batch_json: Optional[Path] = typer.Option(None, "--batch-json", help="JSON array of utterance dicts."),
-    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Exact output WAV path (single utterance)."),
+    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Exact output audio path (single utterance or concatenated)."),
     output_dir: Optional[Path] = typer.Option(None, "-d", "--output-dir", help="Output directory."),
+    audio_format: Optional[str] = typer.Option(None, "--format", help="Output audio format: wav, flac, ogg, mp3, opus."),
+    seed: Optional[int] = typer.Option(None, "--seed", help="Random seed for reproducible generation."),
+    temperature: Optional[float] = typer.Option(None, "--temperature", help="Sampling temperature (0 for greedy decoding)."),
+    top_p: Optional[float] = typer.Option(None, "--top-p", help="Nucleus sampling top-p in (0, 1]."),
+    top_k: Optional[int] = typer.Option(None, "--top-k", help="Top-k sampling cutoff (>= 0)."),
+    repetition_penalty: Optional[float] = typer.Option(None, "--repetition-penalty", help="Repetition penalty (> 0)."),
+    max_new_tokens: Optional[int] = typer.Option(None, "--max-new-tokens", help="Maximum generated audio tokens (>= 1)."),
+    chunk: bool = typer.Option(False, "--chunk", help="Split long text into smaller chunks before synthesis."),
+    max_chars: Optional[int] = typer.Option(None, "--max-chars", help="Maximum characters per chunk when --chunk is enabled."),
+    concat: Optional[bool] = typer.Option(
+        None,
+        "--concat/--no-concat",
+        "--concatenate/--no-concatenate",
+        help="Concatenate utterances/chunks into a single audio file.",
+    ),
+    pause_ms: Optional[int] = typer.Option(None, "--pause-ms", help="Silence pause in ms between concatenated clips."),
     server: Optional[str] = typer.Option(None, "--server", help="Delegate synthesis to a running Resona HTTP server."),
     local: bool = typer.Option(False, "--local", help="Force local in-process execution, ignoring RESONA_SERVER."),
     async_mode: bool = typer.Option(False, "--async", help="Return immediately after submitting to --server."),
@@ -644,20 +822,38 @@ def clone(
     model_size: Optional[ModelSize] = typer.Option(None, "--model-size", help="Model size override."),
     no_normalize: bool = typer.Option(False, "--no-normalize", help="Disable RMS audio normalization."),
     no_trim: bool = typer.Option(False, "--no-trim", help="Disable leading/trailing silence trimming."),
-    play: bool = typer.Option(False, "--play", help="Play generated WAV file(s) after synthesis."),
+    play: bool = typer.Option(False, "--play", help="Play generated audio file(s) after synthesis."),
     json_output: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
 ) -> None:
-    """Clone a voice from a reference audio sample and transcript."""
+    """Clone a voice from a saved voice or a reference audio sample."""
+    allow_multi_out = bool(chunk) if concat is None else concat
     args = _build_clone_args(
         text=text,
+        voice=voice,
         ref_audio=ref_audio,
         ref_text=ref_text,
         ref_text_file=ref_text_file,
+        x_vector_only=x_vector_only,
         language=language,
         file_path=file,
         batch_json=batch_json,
         out=out,
         output_dir=output_dir,
+        allow_multi_out=allow_multi_out,
+    )
+    _apply_generation_options(
+        args,
+        seed=seed,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        repetition_penalty=repetition_penalty,
+        max_new_tokens=max_new_tokens,
+        chunk=chunk,
+        max_chars=max_chars,
+        concat=concat,
+        pause_ms=pause_ms,
+        audio_format=audio_format,
     )
     _run_generation(
         "voice_clone",
@@ -716,6 +912,215 @@ def profiles_cmd(
         print(
             f"{name:22s}  {prof['speaker']:10s}  {prof['language']:10s}  [{tags_str}]  {prof.get('description', '')}"
         )
+
+
+@voices_app.command("list")
+def voices_list_cmd(
+    server: Optional[str] = typer.Option(None, "--server", help="Query saved voices from a running Resona server."),
+    local: bool = typer.Option(False, "--local", help="Read local voice store directly, ignoring RESONA_SERVER."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """List saved voice clone prompts."""
+    target_server = _resolve_generation_server(server, local)
+    if target_server is not None:
+        import httpx
+
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.get(f"{target_server}/api/voices")
+                if resp.status_code >= 400:
+                    _fail(f"Server error listing voices: {_extract_error_detail(resp)}")
+                voices = resp.json()
+        except httpx.RequestError as exc:
+            _fail(f"Resona server at {target_server} is offline or unreachable: {exc}")
+    else:
+        from resona.voices import VoiceStore
+
+        cfg = ResonaConfig.from_env()
+        voices = VoiceStore(cfg.voices_dir).list_voices()
+
+    if json_output:
+        print(json.dumps(voices, indent=2))
+        return
+    if not voices:
+        print("No saved voices.")
+        return
+    for item in voices:
+        print(
+            f"{item.get('name', ''):22s}  {item.get('source_mode', ''):12s}  "
+            f"{item.get('model_size', ''):5s}  {item.get('language') or ''}"
+        )
+
+
+@voices_app.command("save")
+def voices_save_cmd(
+    name: str = typer.Argument(..., help="Name for the saved voice."),
+    ref_audio: Optional[Path] = typer.Option(None, "--ref-audio", help="Reference audio file path."),
+    ref_text: Optional[str] = typer.Option(None, "--ref-text", help="Transcript of the reference audio."),
+    ref_text_file: Optional[Path] = typer.Option(None, "--ref-text-file", help="File containing the reference transcript."),
+    x_vector_only: bool = typer.Option(False, "--x-vector-only", help="Extract speaker embedding only (no --ref-text required)."),
+    instruct: Optional[str] = typer.Option(None, "-i", "--instruct", help="Natural-language voice description for design-then-clone."),
+    sample_text: Optional[str] = typer.Option(None, "--sample-text", help="Reference sentence to synthesize for design-then-clone."),
+    language: str = typer.Option("English", "-l", "--language", help="Language (default: English)."),
+    server: Optional[str] = typer.Option(None, "--server", help="Save voice on a running Resona server."),
+    local: bool = typer.Option(False, "--local", help="Force local in-process execution, ignoring RESONA_SERVER."),
+    device: Optional[str] = typer.Option(None, "--device", help="Torch device override (e.g. cuda:0, cpu)."),
+    model_size: Optional[ModelSize] = typer.Option(None, "--model-size", help="Model size override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Save a reusable voice clone prompt from reference audio or a voice description."""
+    resolved_ref_text = ref_text
+    if ref_text_file is not None:
+        if not ref_text_file.exists():
+            _fail(f"Reference text file not found: {ref_text_file}")
+        resolved_ref_text = ref_text_file.read_text(encoding="utf-8").strip()
+
+    target_server = _resolve_generation_server(server, local)
+    if target_server is not None:
+        if device is not None:
+            _fail("--device cannot be used with --server (server-process setting; use --local to override locally).")
+        if model_size is not None:
+            _fail("--model-size cannot be used with --server (server-process setting; use --local to override locally).")
+
+        payload: dict[str, Any] = {
+            "name": name,
+            "language": language,
+            "x_vector_only_mode": x_vector_only,
+        }
+        if ref_audio is not None:
+            payload["ref_audio"] = str(ref_audio)
+        if resolved_ref_text is not None:
+            payload["ref_text"] = resolved_ref_text
+        if instruct is not None:
+            payload["instruct"] = instruct
+        if sample_text is not None:
+            payload["sample_text"] = sample_text
+
+        import httpx
+
+        try:
+            with httpx.Client(timeout=300.0) as client:
+                resp = client.post(f"{target_server}/api/voices", json=payload)
+                if resp.status_code >= 400:
+                    _fail(f"Server rejected voice save: {_extract_error_detail(resp)}")
+                meta = resp.json()
+        except httpx.RequestError as exc:
+            _fail(f"Resona server at {target_server} is offline or unreachable: {exc}")
+    else:
+        overrides: dict[str, Any] = {"warmup": False}
+        if device is not None:
+            overrides["device"] = device
+        if model_size is not None:
+            overrides["model_size"] = (
+                model_size.value if isinstance(model_size, ModelSize) else model_size
+            )
+        cfg = ResonaConfig.from_env(**overrides)
+        from resona.engine import ResonaEngine
+        from resona.model_manager import ModelManager
+
+        manager = ModelManager(config=cfg, enable_idle_unload=False)
+        engine = ResonaEngine(manager, config=cfg)
+        try:
+            meta = engine.save_voice(
+                name,
+                ref_audio=str(ref_audio) if ref_audio is not None else None,
+                ref_text=resolved_ref_text,
+                x_vector_only_mode=x_vector_only,
+                instruct=instruct,
+                sample_text=sample_text,
+                language=language,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            _fail(str(exc))
+        except Exception as exc:
+            _fail(f"Saving voice failed: {exc}")
+
+    if json_output:
+        print(json.dumps(meta, indent=2))
+        return
+    print(
+        f"Saved voice '{meta.get('name')}' "
+        f"(source={meta.get('source_mode')}, size={meta.get('model_size')})"
+    )
+
+
+@voices_app.command("delete")
+def voices_delete_cmd(
+    name: str = typer.Argument(..., help="Saved voice name to delete."),
+    server: Optional[str] = typer.Option(None, "--server", help="Delete voice on a running Resona server."),
+    local: bool = typer.Option(False, "--local", help="Delete from local voice store directly, ignoring RESONA_SERVER."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Delete a saved voice clone prompt."""
+    from resona.voices import VoiceStore, validate_voice_name
+
+    try:
+        validated = validate_voice_name(name)
+    except ValueError as exc:
+        _fail(str(exc))
+
+    target_server = _resolve_generation_server(server, local)
+    if target_server is not None:
+        import httpx
+
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.delete(f"{target_server}/api/voices/{validated}")
+                if resp.status_code >= 400:
+                    _fail(f"Server rejected voice deletion: {_extract_error_detail(resp)}")
+                result = resp.json()
+        except httpx.RequestError as exc:
+            _fail(f"Resona server at {target_server} is offline or unreachable: {exc}")
+    else:
+        cfg = ResonaConfig.from_env()
+        try:
+            VoiceStore(cfg.voices_dir).delete_voice(validated)
+            result = {"status": "deleted", "name": validated}
+        except (ValueError, FileNotFoundError) as exc:
+            _fail(str(exc))
+
+    if json_output:
+        print(json.dumps(result, indent=2))
+        return
+    print(f"Deleted voice '{result.get('name', name)}'")
+
+
+@app.command("inspect")
+def inspect_cmd(
+    paths: list[Path] = typer.Argument(..., help="Audio file path(s) to inspect."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Inspect audio properties and embedded Resona recreation metadata."""
+    from resona.audio import inspect_audio_file
+
+    results: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            results.append(inspect_audio_file(path))
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            _fail(str(exc))
+
+    if json_output:
+        payload: Any = results[0] if len(results) == 1 else results
+        print(json.dumps(payload, indent=2))
+        return
+
+    for item in results:
+        print(
+            f"{item['path']}  format={item['format']}  "
+            f"sample_rate={item['sample_rate']}Hz  "
+            f"duration={item['duration_seconds']}s  "
+            f"size={item['size_bytes']}B"
+        )
+        meta = item.get("metadata")
+        if meta is None:
+            print("  metadata: none")
+        else:
+            print(f"  mode: {meta.get('mode')}  model_size: {meta.get('model_size')}")
+            if meta.get("text") is not None:
+                print(f"  text: {meta['text']}")
+            if meta.get("recreate_cli"):
+                print(f"  recreate: {meta['recreate_cli']}")
 
 
 @app.command("status")
@@ -792,6 +1197,33 @@ def preload_cmd(
             f"Server: {base_url} | loaded={payload.get('loaded')} "
             f"loading={payload.get('loading')} mode={payload.get('mode')} size={payload.get('size')}"
         )
+
+
+@app.command("unload")
+def unload_cmd(
+    server: Optional[str] = typer.Option(None, "--server", help="Resona HTTP server URL."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Unload the active model from memory on a running Resona server."""
+    import httpx
+
+    base_url = _default_lifecycle_server(server)
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.post(f"{base_url}/api/unload")
+            if resp.status_code >= 400:
+                _fail(f"Server rejected unload: {_extract_error_detail(resp)}")
+            payload = resp.json()
+    except httpx.RequestError as exc:
+        _fail(f"Resona server at {base_url} is offline or unreachable: {exc}")
+
+    if json_output:
+        print(json.dumps(payload, indent=2))
+        return
+    status = payload.get("status", "unknown")
+    prev = payload.get("previous_mode")
+    extra = f" previous_mode={prev}" if prev else ""
+    print(f"Server: {base_url} | status={status}{extra}")
 
 
 @app.command("job")

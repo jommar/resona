@@ -23,6 +23,11 @@ EXPECTED_MCP_TOOLS = {
     "check_job",
     "model_status",
     "preload",
+    "unload",
+    "save_voice",
+    "list_voices",
+    "delete_voice",
+    "inspect_audio",
 }
 
 
@@ -49,6 +54,29 @@ async def _mcp_call_tool(server, name: str, arguments: dict):
     )
     result = await server.request_handlers[mcp_types.CallToolRequest](req)
     return json.loads(result.root.content[0].text)
+
+
+async def _mcp_call_tool_raw(server, name: str, arguments: dict):
+    req = mcp_types.CallToolRequest(
+        params=mcp_types.CallToolRequestParams(name=name, arguments=arguments)
+    )
+    return await server.request_handlers[mcp_types.CallToolRequest](req)
+
+
+def _extract_voice_names(payload) -> set[str]:
+    if isinstance(payload, dict):
+        if "voices" in payload and isinstance(payload["voices"], (list, dict)):
+            return _extract_voice_names(payload["voices"])
+        return set(payload.keys())
+    if isinstance(payload, list):
+        names: set[str] = set()
+        for item in payload:
+            if isinstance(item, dict) and "name" in item:
+                names.add(str(item["name"]))
+            elif isinstance(item, str):
+                names.add(item)
+        return names
+    return set()
 
 
 class TestMcpParity:
@@ -294,3 +322,171 @@ class TestHttpApi:
             json={"text": ["hi"], "profile": "narrator", "out_path": str(inside_file)},
         )
         assert resp_inside.status_code == 200
+
+
+def test_mcp_errors_return_is_error_true(tmp_path: Path):
+    from resona.server import create_mcp_server
+
+    engine, store, _ = _make_engine_and_store(tmp_path)
+    server = create_mcp_server(engine=engine, job_store=store)
+
+    async def _exercise():
+        unknown_res = await _mcp_call_tool_raw(server, "no_such_tool", {})
+        assert unknown_res.root.isError is True
+        unknown_payload = json.loads(unknown_res.root.content[0].text)
+        assert "error" in unknown_payload
+
+        invalid_res = await _mcp_call_tool_raw(
+            server,
+            "custom_voice",
+            {"text": ["Hello"], "language": ["English"], "speaker": ["Nobody"]},
+        )
+        assert invalid_res.root.isError is True
+        invalid_payload = json.loads(invalid_res.root.content[0].text)
+        assert "error" in invalid_payload
+
+    asyncio.run(_exercise())
+
+
+def test_mcp_unload_tool(tmp_path: Path):
+    from resona.server import create_mcp_server
+
+    engine, store, _ = _make_engine_and_store(tmp_path)
+    server = create_mcp_server(engine=engine, job_store=store)
+
+    async def _exercise():
+        tools = await _mcp_list_tools(server)
+        assert "unload" in {t.name for t in tools}
+
+        engine.manager.preload("custom_voice")
+        assert engine.manager.is_loaded is True
+
+        res_unloaded = await _mcp_call_tool_raw(server, "unload", {})
+        assert not res_unloaded.root.isError
+        payload_unloaded = json.loads(res_unloaded.root.content[0].text)
+        assert payload_unloaded["status"] == "unloaded"
+        assert payload_unloaded["previous_mode"] == "custom_voice"
+
+        res_again = await _mcp_call_tool_raw(server, "unload", {})
+        assert not res_again.root.isError
+        payload_again = json.loads(res_again.root.content[0].text)
+        assert payload_again["status"] == "already_unloaded"
+
+        engine.manager._active_inferences = 1
+        engine.manager._loaded = True
+        engine.manager._current_mode = "custom_voice"
+        try:
+            res_busy = await _mcp_call_tool_raw(server, "unload", {})
+            assert not res_busy.root.isError
+            payload_busy = json.loads(res_busy.root.content[0].text)
+            assert payload_busy["status"] == "busy"
+        finally:
+            engine.manager._active_inferences = 0
+
+    asyncio.run(_exercise())
+
+
+def test_mcp_saved_voice_tools(monkeypatch, tmp_path: Path):
+    from resona.server import create_mcp_server
+
+    monkeypatch.setenv("RESONA_VOICES_DIR", str(tmp_path / "voices"))
+    engine, store, _ = _make_engine_and_store(tmp_path)
+    server = create_mcp_server(engine=engine, job_store=store)
+    ref_wav = write_test_wav(tmp_path / "ref.wav")
+
+    async def _exercise():
+        tools = await _mcp_list_tools(server)
+        tool_names = {t.name for t in tools}
+        assert {"save_voice", "list_voices", "delete_voice"}.issubset(tool_names)
+
+        res_save = await _mcp_call_tool_raw(
+            server,
+            "save_voice",
+            {"name": "alice", "ref_audio": str(ref_wav), "ref_text": "Reference text"},
+        )
+        assert not res_save.root.isError
+
+        res_list = await _mcp_call_tool_raw(server, "list_voices", {})
+        assert not res_list.root.isError
+        voices_payload = json.loads(res_list.root.content[0].text)
+        assert "alice" in _extract_voice_names(voices_payload)
+
+        res_clone = await _mcp_call_tool_raw(
+            server,
+            "voice_clone",
+            {"text": ["Hello alice"], "language": ["English"], "voice": "alice"},
+        )
+        assert not res_clone.root.isError
+        clone_payload = json.loads(res_clone.root.content[0].text)
+        files = clone_payload["files"]
+        assert len(files) == 1
+
+        deadline = time.monotonic() + 5.0
+        check_res = {}
+        while time.monotonic() < deadline:
+            check_res = await _mcp_call_tool(server, "check_job", {"paths": files})
+            if check_res[files[0]]["status"] == "done":
+                break
+            await asyncio.sleep(0.02)
+        assert check_res[files[0]]["status"] == "done"
+
+        res_delete = await _mcp_call_tool_raw(server, "delete_voice", {"name": "alice"})
+        assert not res_delete.root.isError
+
+        res_list_after = await _mcp_call_tool_raw(server, "list_voices", {})
+        assert not res_list_after.root.isError
+        voices_after = json.loads(res_list_after.root.content[0].text)
+        assert "alice" not in _extract_voice_names(voices_after)
+
+    asyncio.run(_exercise())
+
+
+def test_mcp_inspect_audio_tool(tmp_path: Path):
+    from resona.server import create_mcp_server
+
+    engine, store, _ = _make_engine_and_store(tmp_path)
+    server = create_mcp_server(engine=engine, job_store=store)
+    out_wav = tmp_path / "out" / "inspected.wav"
+    engine.synthesize(
+        "custom_voice",
+        {
+            "text": ["MCP inspect test"],
+            "language": ["English"],
+            "speaker": ["Ryan"],
+            "seed": 11,
+            "out_path": str(out_wav),
+        },
+    )
+    plain_wav = write_test_wav(tmp_path / "plain.wav")
+
+    async def _exercise():
+        tools = await _mcp_list_tools(server)
+        assert "inspect_audio" in {t.name for t in tools}
+
+        res_ok = await _mcp_call_tool_raw(server, "inspect_audio", {"path": str(out_wav)})
+        assert not res_ok.root.isError
+        payload = json.loads(res_ok.root.content[0].text)
+        assert payload["has_resona_metadata"] is True
+        assert payload["format"] == "wav"
+        assert payload["sample_rate"] == 24000
+        assert payload["duration_seconds"] > 0
+        assert payload["size_bytes"] > 0
+        assert payload["metadata"]["mode"] == "custom_voice"
+        assert payload["metadata"]["text"] == "MCP inspect test"
+        assert payload["metadata"]["seed"] == 11
+        assert "recreate_cli" in payload["metadata"]
+
+        res_plain = await _mcp_call_tool_raw(server, "inspect_audio", {"path": str(plain_wav)})
+        assert not res_plain.root.isError
+        plain_payload = json.loads(res_plain.root.content[0].text)
+        assert plain_payload["has_resona_metadata"] is False
+        assert plain_payload["metadata"] is None
+
+        res_missing = await _mcp_call_tool_raw(
+            server, "inspect_audio", {"path": str(tmp_path / "missing.wav")}
+        )
+        assert res_missing.root.isError is True
+        err_payload = json.loads(res_missing.root.content[0].text)
+        assert "error" in err_payload
+
+    asyncio.run(_exercise())

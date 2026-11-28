@@ -11,8 +11,8 @@ All models run on the user's GPU (or CPU) — no cloud API calls.
 
 ## Choosing CLI vs MCP
 
-- **CLI (`resona ...`)**: Runs **locally in-process by default** and **blocks** until WAV files are written — ideal for scripts, one-shot synthesis, exact output paths (`-o`), piped stdin, or `--play`. Pass `--server URL` (or set `RESONA_SERVER`) to reuse a warm persistent server (`resona --sse`).
-- **MCP tools (`custom_voice`, `voice_design`, `voice_clone`, ...)**: Available when the Resona MCP server is connected. Generation is **non-blocking** — always poll `check_job` until `"done"`.
+- **CLI (`resona ...`)**: Runs **locally in-process by default** and **blocks** until audio files are written — ideal for scripts, one-shot synthesis, exact output paths (`-o`), compressed formats (`--format`), piped stdin, or `--play`. Pass `--server URL` (or set `RESONA_SERVER`) to reuse a warm persistent server (`resona --sse`).
+- **MCP tools (`custom_voice`, `voice_design`, `voice_clone`, ...)**: Available when the Resona MCP server is connected. Generation is **non-blocking** — always poll `check_job` until `"done"`. All MCP errors set `isError=True` with JSON `{"error": "..."}`.
 
 ---
 
@@ -22,6 +22,7 @@ All models run on the user's GPU (or CPU) — no cloud API calls.
 
 - Generation commands (`speak`, `design`, `clone`) run **locally in-process by default** (no silent server auto-detect; warmup and idle-unload disabled).
 - Set `--server URL` or `RESONA_SERVER` to delegate to a persistent server (`resona --sse` / `resona serve --sse`). If unreachable, the CLI fails loudly without falling back to local execution.
+- In `--server` mode, `--no-normalize` and `--no-trim` are forwarded per request; `--device` and `--model-size` fail loudly (pass `--local` to override locally).
 - Pass `--local` to override `RESONA_SERVER` and force local in-process execution.
 - `--async` is server-only (fails in local mode); it submits and prints output paths immediately for later polling with `resona job`.
 
@@ -30,39 +31,53 @@ All models run on the user's GPU (or CPU) — no cloud API calls.
 ```bash
 # Preset speaker or named profile (alias: custom-voice)
 resona speak "Hello world" -s Ryan -l English -o hello.wav
-resona speak "Once upon a time..." -p narrator -o intro.wav
-resona speak "Override speaker" -p narrator -s Aiden --json
+resona speak "Once upon a time..." -p narrator --seed 42 -o intro.mp3
+resona speak -f script.txt --chunk --max-chars 400 --pause-ms 250 -o narration.flac
 echo "Piped line" | resona speak -p podcast_host --play
-resona speak -f lines.txt -d ./out
 resona speak --batch-json batch.json -d ./out
 
 # Voice design from natural-language description (1.7B only; alias: voice-design)
 resona design "Good evening." -i "Deep male narrator, slow and solemn" -o evening.wav
 
-# Voice cloning from a 3–5s reference clip + transcript (alias: voice-clone)
+# Voice cloning: reference clip + transcript, transcript-free (--x-vector-only), or saved voice (--voice)
 resona clone "Speak this in the cloned voice." \
   --ref-audio ref.wav \
   --ref-text "Exact transcript of ref.wav" \
   -o cloned.wav
-resona clone "Another line." --ref-audio ref.wav --ref-text-file ref.txt -o out.wav
+resona clone "No transcript needed." --ref-audio ref.wav --x-vector-only -o xvec.wav
+resona clone "Reuse saved voice." --voice my_narrator -o line.wav
 ```
 
 **Command-specific options:**
 - `speak`: `-p/--profile`, `-s/--speaker` (default `Ryan`), `-l/--language` (default `English`), `-i/--instruct`
 - `design`: `-i/--instruct` (required unless `--batch-json`), `-l/--language` (default `English`)
-- `clone`: `--ref-audio` (required), `--ref-text` or `--ref-text-file` (one required), `-l/--language` (default `English`)
+- `clone`: `--voice` (mutually exclusive with `--ref-audio`), `--ref-audio`, `--ref-text` or `--ref-text-file` (required with `--ref-audio` unless `--x-vector-only`), `--x-vector-only`, `-l/--language` (default `English`)
 
 **Shared generation options:**
 - Input: positional `TEXT...`, `-f/--file` (one line per utterance, or `-` for stdin), stdin (`-` or piped non-TTY), or `--batch-json` (JSON array of utterance dicts)
-- Output: `-o/--out` (exact WAV path, single utterance only), `-d/--output-dir`, `--json` (structured JSON on stdout; default stdout is one absolute WAV path per line)
-- Routing & runtime: `--server URL`, `--local`, `--async`, `--poll-interval S` (default `0.25`), `--device DEV`, `--model-size {0.6B,1.7B}`, `--no-normalize`, `--no-trim`, `--play`, global `-v/--verbose` (before subcommand)
+- Output & formats: `-o/--out` (exact path; single utterance or concatenated output), `-d/--output-dir`, `--format {wav,flac,ogg,mp3,opus}` (inferred from `-o` suffix or `wav`), `--json` (structured JSON on stdout; default stdout is one absolute path per line)
+- Sampling & chunking: `--seed INT`, `--temperature FLOAT` (`0` = deterministic greedy), `--top-p FLOAT`, `--top-k INT`, `--repetition-penalty FLOAT`, `--max-new-tokens INT`, `--chunk`, `--max-chars INT` (default `400`), `--concat/--no-concat` (`--concatenate/--no-concatenate`; defaults on when `--chunk` is set), `--pause-ms INT` (default `250`)
+- Routing & runtime: `--server URL`, `--local`, `--async`, `--poll-interval S` (default `0.25`), `--device DEV` (local only), `--model-size {0.6B,1.7B}` (local only), `--no-normalize`, `--no-trim`, `--play`, global `-v/--verbose` (before subcommand)
 
-### Catalog Commands (Fast Path — No Model/Torch Load)
+### Saved Voices (`resona voices`)
+
+Persist reusable voice clone prompts (`prompt.safetensors` + `meta.json` under `RESONA_VOICES_DIR`; honor `--server` / `--local`):
+
+```bash
+resona voices list [--server URL] [--local] [--json]
+resona voices save alice --ref-audio alice.wav --ref-text "Exact transcript."
+resona voices save bob --ref-audio bob.wav --x-vector-only
+resona voices save warm_host -i "Warm female narrator" [--sample-text "..."] [-l English]  # design-then-clone (1.7B)
+resona voices delete alice [--server URL] [--local] [--json]
+```
+
+### Catalog & Inspect Commands (Fast Path — No Model/Torch Load)
 
 ```bash
 resona speakers [--json]
 resona languages [--json]
 resona profiles [--tag TAG] [--language LANG] [--json]
+resona inspect PATH... [--json]   # reads audio properties + embedded Resona recreation metadata & recreate_cli
 ```
 
 ### Server Lifecycle & Job Commands
@@ -72,6 +87,7 @@ Target `--server URL`, `RESONA_SERVER`, or `http://${RESONA_HOST:-127.0.0.1}:${R
 ```bash
 resona status [--server URL] [--json]
 resona preload [MODE] [--wait] [--poll-interval S] [--server URL] [--json]
+resona unload [--server URL] [--json]   # frees VRAM when idle (exits non-zero on HTTP 409 busy)
 resona job PATH... [--wait] [--poll-interval S] [--server URL] [--json]
 ```
 
@@ -79,7 +95,7 @@ resona job PATH... [--wait] [--poll-interval S] [--server URL] [--json]
 
 ```bash
 resona                                      # stdio MCP server (legacy default)
-resona --sse [--host H] [--port P]          # SSE MCP + HTTP API (legacy flags)
+resona --sse [--host H] [--port P]          # SSE MCP + HTTP API (/api/*, /api/files/*, /v1/audio/speech)
 resona serve [--sse] [--host H] [--port P]  # explicit subcommand (alias: mcp)
 ```
 
@@ -92,19 +108,37 @@ resona serve [--sse] [--host H] [--port P]  # explicit subcommand (alias: mcp)
 **IMPORTANT: MCP generation is non-blocking.** These tools return file paths immediately
 while audio is generated in the background. Files are NOT ready yet when the call returns.
 **Always use `check_job` to verify completion before playing, reading, or referencing files.**
+GPU inference is serialized; `/health`, `/api/status`, and `unload` never block.
 
-Lifecycle: `preload` (optional) → call generation tool → `check_job` until `"done"` → use files.
+Lifecycle: `preload` (optional) → call generation tool → `check_job` until `"done"` → use files → `unload` (optional).
+
+**Shared optional parameters on all three generation tools:**
+```
+output_dir?: string          — output directory override
+output_path?: string         — exact output path (single utterance or concatenated output)
+format?: string              — wav | flac | ogg | mp3 | opus (default: inferred from output_path or wav)
+normalize?: boolean          — peak/RMS normalization override
+trim_silence?: boolean       — leading/trailing silence trim override
+seed?: integer               — RNG seed for reproducible synthesis
+temperature?: number         — >= 0 (0 enables deterministic greedy decoding)
+top_p?: number               — in (0, 1]
+top_k?: integer              — >= 0
+repetition_penalty?: number  — > 0
+max_new_tokens?: integer     — >= 1
+chunk?: boolean              — split long text on paragraph/sentence boundaries
+max_chars?: integer          — max chars per chunk (>= 20, default 400)
+concatenate?: boolean        — join clips into one file (defaults true when chunk=true)
+pause_ms?: integer           — silence gap in ms between concatenated clips (>= 0, default 250)
+```
 
 ### `custom_voice`
-Generate speech using a preset voice (9 speakers across 10 languages) or a named profile.
+Generate speech using a preset voice (9 speakers across 10 languages) or a named profile (built-in or user-defined).
 ```
 text: string[]        — one or more lines to speak (required)
 language?: string[]   — per line (e.g. "English", "Chinese", "Auto"); optional if profile is set
 speaker?: string[]    — per line (use list_speakers); optional if profile is set
 instruct?: string[]   — optional style per line ("Angry", "Whispering", "Very happy")
 profile?: string      — optional named profile supplying default speaker/language/instruct
-output_dir?: string   — optional output directory override
-output_path?: string  — optional exact WAV path (single utterance only)
 ```
 Returns: `{"files": ["/path/to/audio.wav", ...], "total": N, "message": "..."}`
 
@@ -114,20 +148,29 @@ Create a synthetic voice from a natural language description. **Only available w
 text: string[]        — one or more lines to speak
 language: string[]    — per line
 instruct: string[]    — voice description per line
-output_dir?: string   — optional output directory override
-output_path?: string  — optional exact WAV path (single utterance only)
 ```
 Example instruct: `"Deep male narrator, slow and solemn"`, `"Young female anime character, high-pitched and energetic"`, `"Elderly professor, slightly raspy, speaking with wisdom"`.
 
 ### `voice_clone`
-Clone any voice from a 3-second reference audio.
+Clone a voice from a 3-second reference audio or reuse a saved voice prompt.
 ```
-text: string[]        — lines to speak in the cloned voice
-language: string[]    — per line
-ref_audio: string     — path or URL to reference audio file (WAV, MP3, etc.)
-ref_text: string      — exact transcript of reference audio
-output_dir?: string   — optional output directory override
-output_path?: string  — optional exact WAV path (single utterance only)
+text: string[]               — lines to speak in the cloned voice
+language: string[]           — per line
+voice?: string               — saved voice name (mutually exclusive with ref_audio)
+ref_audio?: string           — path or URL to reference audio file (mutually exclusive with voice)
+ref_text?: string            — exact transcript of ref_audio (required unless x_vector_only_mode=true or voice is set)
+x_vector_only_mode?: boolean — speaker embedding only without ref_text (default: false)
+```
+
+### `save_voice` / `list_voices` / `delete_voice`
+- `save_voice`: Save a reusable voice prompt (`name` required; provide `ref_audio` + `ref_text`/`x_vector_only_mode=true`, or `instruct` + optional `sample_text`/`language` for design-then-clone).
+- `list_voices`: List all saved voices and their metadata.
+- `delete_voice`: Delete a saved voice by `name`.
+
+### `inspect_audio`
+Inspect an audio file's properties and embedded Resona recreation metadata (`recreate_cli`, parameters, audio stats) without loading a model:
+```
+path: string — path to audio file to inspect
 ```
 
 ### `check_job`
@@ -135,29 +178,33 @@ Check whether generated audio files are ready.
 ```
 paths: string[] — file paths returned by custom_voice, voice_design, or voice_clone
 ```
-Returns per-path status: `"pending"`, `"loading_model"`, `"generating"`, `"writing_files"`, `"done"`, or `"error"` (with error message). Poll until all files are `"done"`.
+Returns per-path status: `"pending"`, `"loading_model"`, `"generating"`, `"writing_files"`, `"done"` (with `duration_seconds`, `sample_rate`, `format`, `size_bytes`), or `"error"` (with error message). Terminal entries are retained for 30 minutes after completion so repeated polls stay consistent.
 
-### `model_status`
-Check whether the model is loaded and ready for generation.
-Returns `{"loaded": bool, "loading": bool, "mode": str|null, "size": str, "idle_after_seconds": float, "error": str|null}`.
-
-### `preload`
-Preload a voice model into memory to avoid timeouts on first generation.
-```
-mode?: string — "custom_voice" (default), "voice_design", or "voice_clone"
-```
-Returns immediately. Use `model_status` to check when loading is complete.
+### `model_status` / `preload` / `unload`
+- `model_status`: Returns `{"loaded": bool, "loading": bool, "mode": str|null, "size": str, "idle_after_seconds": float, "error": str|null}`.
+- `preload`: Preload a voice model (`mode`: `"custom_voice"`, `"voice_design"`, or `"voice_clone"`). Returns immediately; poll `model_status`.
+- `unload`: Unload the active model from GPU/CPU memory when idle (`"unloaded"`, `"already_unloaded"`, or `"busy"` if loading/inferring).
 
 ### `list_speakers` / `list_languages` / `list_profiles`
 - `list_speakers`: Returns available preset speakers with gender, description, and native language.
 - `list_languages`: Returns all supported languages (including `"Auto"`).
-- `list_profiles`: Returns 35 pre-configured voice profiles; supports optional `tag` and `language` filters.
+- `list_profiles`: Returns built-in + user-defined voice profiles; supports optional `tag` and `language` filters.
 
 ---
 
-## Voice Profiles (35)
+## HTTP API Quick Reference (SSE Server Mode)
 
-Get full details with `resona profiles` or `list_profiles`.
+- `GET /health`, `GET /api/status`, `GET /api/speakers`, `GET /api/languages`, `GET /api/profiles`
+- `POST /api/preload`, `POST /api/unload` (`409` if busy)
+- `GET /api/voices`, `POST /api/voices`, `DELETE /api/voices/{name}`
+- `POST /api/generate/{mode}`, `POST /api/jobs/check`, `GET /api/files/{file_path:path}` (scoped to `RESONA_OUTPUT_DIR`)
+- `POST /v1/audio/speech` — OpenAI-compatible synchronous speech endpoint (`mp3`/`opus`/`flac`/`wav`/`ogg`/`pcm`; resolves `voice` as saved voice → profile → built-in speaker)
+
+---
+
+## Voice Profiles (35 Built-in + User-Defined)
+
+Get full details with `resona profiles` or `list_profiles`. Define custom profiles (or override built-ins) in `~/.config/resona/profiles.toml`, `~/.config/resona/profiles.json`, or `RESONA_PROFILES_FILE`.
 
 - **Professional:** `news_anchor` `ceo` `presenter` `interviewer`
 - **Narration & Storytelling:** `narrator` `storyteller` `historian` `sports_commentator`
@@ -193,6 +240,8 @@ Get full details with `resona profiles` or `list_profiles`.
 | `RESONA_DEVICE` | `cuda:0` | Torch device for inference (`cuda:0`, `cpu`, etc.) |
 | `RESONA_MODEL_SIZE` | `1.7B` | Model size: `1.7B` or `0.6B` |
 | `RESONA_OUTPUT_DIR` | `./output` | Where audio files are saved |
+| `RESONA_VOICES_DIR` | `~/.config/resona/voices` | Directory for saved voice clone prompts (`prompt.safetensors` + `meta.json`) |
+| `RESONA_PROFILES_FILE` | (auto) | Optional `.toml`/`.json` user profiles file (defaults to `~/.config/resona/profiles.{toml,json}`) |
 | `RESONA_SERVER` | (unset) | Base URL of a running Resona HTTP server for CLI delegation |
 | `RESONA_HOST` | `127.0.0.1` | Bind host for `resona --sse` / `resona serve --sse` and default lifecycle host |
 | `RESONA_PORT` | `9090` | Bind port for `resona --sse` / `resona serve --sse` and default lifecycle port |

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import sys
 import threading
 import time
 import types
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -25,11 +27,32 @@ from conftest import (
 runner = CliRunner()
 
 
+@dataclass
+class _FakeVoiceClonePromptItem:
+    ref_code: Any = None
+    ref_spk_embedding: Any = None
+    x_vector_only_mode: bool = False
+    icl_mode: bool = True
+    ref_text: str | None = None
+
+
 def _install_fake_qwen(monkeypatch, model: FakeTTSModel) -> None:
-    fake_qwen = types.SimpleNamespace(
-        Qwen3TTSModel=types.SimpleNamespace(from_pretrained=lambda *a, **kw: model)
-    )
+    fake_qwen = types.ModuleType("qwen_tts")
+    fake_qwen.__path__ = []
+    fake_qwen.Qwen3TTSModel = types.SimpleNamespace(from_pretrained=lambda *a, **kw: model)
+
+    fake_inference = types.ModuleType("qwen_tts.inference")
+    fake_inference.__path__ = []
+
+    fake_model_mod = types.ModuleType("qwen_tts.inference.qwen3_tts_model")
+    fake_model_mod.VoiceClonePromptItem = _FakeVoiceClonePromptItem
+
+    fake_qwen.inference = fake_inference
+    fake_inference.qwen3_tts_model = fake_model_mod
+
     monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+    monkeypatch.setitem(sys.modules, "qwen_tts.inference", fake_inference)
+    monkeypatch.setitem(sys.modules, "qwen_tts.inference.qwen3_tts_model", fake_model_mod)
     monkeypatch.setenv("RESONA_DEVICE", "cpu")
     monkeypatch.setenv("RESONA_WARMUP", "0")
 
@@ -532,3 +555,314 @@ class TestEntrypointCompat:
         entry.main()
         assert mock_serve.await_count == 0
         mock_serve_sse.assert_awaited_once_with("0.0.0.0", 9191)
+
+
+def _extract_voice_names(payload) -> set[str]:
+    if isinstance(payload, dict):
+        if "voices" in payload and isinstance(payload["voices"], (list, dict)):
+            return _extract_voice_names(payload["voices"])
+        return set(payload.keys())
+    if isinstance(payload, list):
+        names: set[str] = set()
+        for item in payload:
+            if isinstance(item, dict) and "name" in item:
+                names.add(str(item["name"]))
+            elif isinstance(item, str):
+                names.add(item)
+        return names
+    return set()
+
+
+def test_server_flag_forwarding_and_local_only_rejection(tmp_path: Path):
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    from resona.cli import app
+
+    captured_bodies: list[dict] = []
+    out_file = tmp_path / "srv.wav"
+
+    async def handle_capture(request: Request):
+        captured_bodies.append(await request.json())
+        return JSONResponse({"files": [str(out_file)], "total": 1, "status": "done"})
+
+    capture_app = Starlette(
+        routes=[Route("/api/generate/custom_voice", endpoint=handle_capture, methods=["POST"])]
+    )
+
+    with run_asgi_server(capture_app) as base_url:
+        res_forward = runner.invoke(
+            app,
+            [
+                "speak",
+                "Hi",
+                "--server",
+                base_url,
+                "--no-normalize",
+                "--no-trim",
+                "--async",
+                "--json",
+            ],
+        )
+        assert res_forward.exit_code == 0, res_forward.stderr
+        assert len(captured_bodies) == 1
+        assert captured_bodies[0].get("normalize") is False
+        assert captured_bodies[0].get("trim_silence") is False
+
+        captured_bodies.clear()
+
+        res_device = runner.invoke(
+            app, ["speak", "Hi", "--server", base_url, "--device", "cpu"]
+        )
+        assert res_device.exit_code != 0
+        assert res_device.stderr.strip() != ""
+
+        res_size = runner.invoke(
+            app, ["speak", "Hi", "--server", base_url, "--model-size", "0.6B"]
+        )
+        assert res_size.exit_code != 0
+        assert res_size.stderr.strip() != ""
+        assert len(captured_bodies) == 0
+
+
+def test_cli_unload_command(tmp_path: Path):
+    from resona.cli import app
+    from resona.config import ResonaConfig
+    from resona.engine import JobStore, ResonaEngine
+    from resona.http_api import create_http_app
+
+    cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "srv_out", warmup=False)
+    mgr = FakeModelManager(output_dir=tmp_path / "srv_out", model=FakeTTSModel(), config=cfg)
+    mgr.preload("custom_voice")
+    engine = ResonaEngine(mgr, config=cfg)
+    store = JobStore(engine, start_cleanup=False)
+    http_app = create_http_app(engine=engine, job_store=store)
+
+    with run_asgi_server(http_app) as base_url:
+        res_ok = runner.invoke(app, ["unload", "--server", base_url, "--json"])
+        assert res_ok.exit_code == 0, res_ok.stderr
+        assert json.loads(res_ok.stdout)["status"] == "unloaded"
+
+        mgr._active_inferences = 1
+        mgr._loaded = True
+        mgr._current_mode = "custom_voice"
+        try:
+            res_busy = runner.invoke(app, ["unload", "--server", base_url, "--json"])
+            assert res_busy.exit_code != 0
+        finally:
+            mgr._active_inferences = 0
+
+
+def test_cli_saved_voice_commands(monkeypatch, tmp_path: Path):
+    from resona.cli import app
+
+    monkeypatch.setenv("RESONA_VOICES_DIR", str(tmp_path / "voices"))
+    model = FakeTTSModel()
+    _install_fake_qwen(monkeypatch, model)
+    ref_wav = write_test_wav(tmp_path / "ref.wav")
+    out_wav = tmp_path / "cloned_alice.wav"
+
+    res_save = runner.invoke(
+        app,
+        [
+            "voices",
+            "save",
+            "alice",
+            "--ref-audio",
+            str(ref_wav),
+            "--ref-text",
+            "Ref",
+            "--json",
+        ],
+    )
+    assert res_save.exit_code == 0, res_save.stderr
+
+    res_list = runner.invoke(app, ["voices", "list", "--json"])
+    assert res_list.exit_code == 0, res_list.stderr
+    assert "alice" in _extract_voice_names(json.loads(res_list.stdout))
+
+    res_clone = runner.invoke(
+        app,
+        ["clone", "Hello", "--voice", "alice", "-o", str(out_wav)],
+    )
+    assert res_clone.exit_code == 0, res_clone.stderr
+    assert out_wav.exists()
+
+    res_delete = runner.invoke(app, ["voices", "delete", "alice", "--json"])
+    assert res_delete.exit_code == 0, res_delete.stderr
+
+
+def test_cli_clone_x_vector_only_flag(monkeypatch, tmp_path: Path):
+    from resona.cli import app
+
+    model = FakeTTSModel()
+    _install_fake_qwen(monkeypatch, model)
+    ref_wav = write_test_wav(tmp_path / "ref.wav")
+    out_wav = tmp_path / "xvec.wav"
+
+    res = runner.invoke(
+        app,
+        ["clone", "Hello", "--ref-audio", str(ref_wav), "--x-vector-only", "-o", str(out_wav)],
+    )
+    assert res.exit_code == 0, res.stderr
+    assert out_wav.exists()
+    assert model.calls[-1][0] == "generate_voice_clone"
+    assert model.calls[-1][1].get("x_vector_only_mode") is True
+
+
+def test_cli_generation_controls_flags(monkeypatch, tmp_path: Path):
+    from resona.cli import app
+
+    model = FakeTTSModel()
+    _install_fake_qwen(monkeypatch, model)
+    out_wav = tmp_path / "sampled.wav"
+
+    res = runner.invoke(
+        app,
+        [
+            "speak",
+            "Hello",
+            "--seed",
+            "42",
+            "--temperature",
+            "0.7",
+            "--top-p",
+            "0.9",
+            "--top-k",
+            "50",
+            "--repetition-penalty",
+            "1.1",
+            "--max-new-tokens",
+            "128",
+            "-o",
+            str(out_wav),
+        ],
+    )
+    assert res.exit_code == 0, res.stderr
+    assert out_wav.exists()
+    assert model.calls[-1][0] == "generate_custom_voice"
+    call_kwargs = model.calls[-1][1]
+    assert call_kwargs.get("temperature") == pytest.approx(0.7)
+    assert call_kwargs.get("top_p") == pytest.approx(0.9)
+    assert call_kwargs.get("top_k") == 50
+    assert call_kwargs.get("repetition_penalty") == pytest.approx(1.1)
+    assert call_kwargs.get("max_new_tokens") == 128
+
+
+def test_cli_chunk_and_concatenate_flags(monkeypatch, tmp_path: Path):
+    from resona.cli import app
+
+    model = FakeTTSModel()
+    _install_fake_qwen(monkeypatch, model)
+    out_wav = tmp_path / "chunked.wav"
+    long_text = (
+        "First sentence is long enough to contribute meaningfully to the total length. "
+        "Second sentence adds even more words for splitting cleanly. "
+        "Third sentence ensures we exceed one hundred sixty characters easily."
+    )
+    assert len(long_text) > 160
+
+    res = runner.invoke(
+        app,
+        [
+            "speak",
+            long_text,
+            "--chunk",
+            "--max-chars",
+            "80",
+            "--pause-ms",
+            "200",
+            "-o",
+            str(out_wav),
+        ],
+    )
+    assert res.exit_code == 0, res.stderr
+    assert out_wav.exists()
+    assert len(model.calls) >= 1
+    assert len(model.calls[0][1]["text"]) > 1
+
+
+def test_cli_inspect_audio_fast_path_and_errors(monkeypatch, tmp_path: Path):
+    import subprocess
+
+    from resona.cli import app
+
+    model = FakeTTSModel()
+    _install_fake_qwen(monkeypatch, model)
+    resona_wav = tmp_path / "spoken.wav"
+    res_gen = runner.invoke(
+        app,
+        [
+            "speak",
+            "Inspect CLI line",
+            "--speaker",
+            "Ryan",
+            "--seed",
+            "99",
+            "-o",
+            str(resona_wav),
+        ],
+    )
+    assert res_gen.exit_code == 0, res_gen.stderr
+    assert resona_wav.exists()
+
+    plain_wav = write_test_wav(tmp_path / "plain.wav")
+
+    res_human = runner.invoke(app, ["inspect", str(resona_wav)])
+    assert res_human.exit_code == 0, res_human.stderr
+    assert "Inspect CLI line" in res_human.stdout
+    assert "resona speak" in res_human.stdout
+
+    res_single_json = runner.invoke(app, ["inspect", str(resona_wav), "--json"])
+    assert res_single_json.exit_code == 0, res_single_json.stderr
+    single_parsed = json.loads(res_single_json.stdout)
+    single_item = single_parsed[0] if isinstance(single_parsed, list) else single_parsed
+    assert single_item["has_resona_metadata"] is True
+    assert single_item["metadata"]["text"] == "Inspect CLI line"
+    assert single_item["metadata"]["seed"] == 99
+    assert "recreate_cli" in single_item["metadata"]
+
+    res_multi_json = runner.invoke(app, ["inspect", str(resona_wav), str(plain_wav), "--json"])
+    assert res_multi_json.exit_code == 0, res_multi_json.stderr
+    multi_parsed = json.loads(res_multi_json.stdout)
+    assert isinstance(multi_parsed, list) and len(multi_parsed) == 2
+    assert multi_parsed[0]["has_resona_metadata"] is True
+    assert multi_parsed[1]["has_resona_metadata"] is False
+    assert multi_parsed[1]["metadata"] is None
+
+    res_missing = runner.invoke(app, ["inspect", str(tmp_path / "missing.wav")])
+    assert res_missing.exit_code != 0
+
+    script = "\n".join(
+        [
+            "import io, json, sys",
+            "from contextlib import redirect_stdout",
+            "from resona.cli import main",
+            "buf = io.StringIO()",
+            f"args = ['inspect', {str(resona_wav)!r}, '--json']",
+            "sys.argv = ['resona', *args]",
+            "try:",
+            "    with redirect_stdout(buf):",
+            "        main(args)",
+            "except SystemExit as e:",
+            "    assert e.code in (0, None), e.code",
+            "payload = json.loads(buf.getvalue())",
+            "item = payload[0] if isinstance(payload, list) else payload",
+            "print(json.dumps({",
+            "    'has_meta': item['has_resona_metadata'],",
+            "    'heavy': [m for m in ('torch', 'qwen_tts') if m in sys.modules],",
+            "}))",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    sub_result = json.loads(proc.stdout)
+    assert sub_result["has_meta"] is True
+    assert sub_result["heavy"] == []

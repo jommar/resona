@@ -7,7 +7,9 @@ be overridden per command with CLI flags where applicable).
 | --- | --- | --- |
 | `RESONA_DEVICE` | `cuda:0` | Torch device for inference (`cuda:0`, `cpu`, etc.; uses `float32` on CPU) |
 | `RESONA_MODEL_SIZE` | `1.7B` | Model size: `1.7B` (best quality) or `0.6B` (lower VRAM) |
-| `RESONA_OUTPUT_DIR` | `./output` | Where generated WAV files are saved |
+| `RESONA_OUTPUT_DIR` | `./output` | Where generated audio files are saved |
+| `RESONA_VOICES_DIR` | `~/.config/resona/voices` | Directory for persistent saved voice clone prompts (`prompt.safetensors` + `meta.json`) |
+| `RESONA_PROFILES_FILE` | (auto) | Optional path to a `.toml` or `.json` user-defined voice profiles file (defaults to `~/.config/resona/profiles.toml`, then `~/.config/resona/profiles.json`) |
 | `RESONA_SERVER` | (unset) | Base URL of a running Resona HTTP server for CLI delegation (e.g. `http://127.0.0.1:9090`) |
 | `RESONA_HOST` | `127.0.0.1` | Bind host for `resona --sse` / `resona serve --sse` and default host for lifecycle CLI commands |
 | `RESONA_PORT` | `9090` | Bind port for `resona --sse` / `resona serve --sse` and default port for lifecycle CLI commands |

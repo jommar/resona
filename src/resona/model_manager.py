@@ -18,7 +18,7 @@ from typing import Optional
 
 import numpy as np
 
-from resona.catalog import LANGUAGES, MODEL_MAP, SPEAKERS, VALID_MODES
+from resona.catalog import LANGUAGES, MODEL_MAP, SPEAKERS, VALID_MODES, load_all_profiles
 from resona.config import ResonaConfig
 from resona.profiles import PROFILES
 
@@ -279,7 +279,7 @@ class ModelManager:
     def _touch(self) -> None:
         self._last_use = time.monotonic()
 
-    def _unload_locked(self) -> None:
+    def _unload_locked(self, reason: str = "idle") -> None:
         if self._model is None and not self._loaded:
             return
         self._model = None
@@ -292,13 +292,42 @@ class ModelManager:
                 torch.cuda.empty_cache()
         except Exception:
             pass
-        logger.info("Model unloaded after %.0fs idle", self.config.max_idle_seconds)
+        if reason == "idle":
+            logger.info("Model unloaded after %.0fs idle", self.config.max_idle_seconds)
+        else:
+            logger.info("Model unloaded (%s)", reason)
 
     def _unload(self) -> None:
         with self._lock:
             if self._active_inferences > 0:
                 return
             self._unload_locked()
+
+    def unload(self) -> dict:
+        """Unload the active model from memory/VRAM if idle."""
+        if self._loading:
+            return {
+                "status": "busy",
+                "mode": self._current_mode,
+                "loading": True,
+                "active_inferences": self._active_inferences,
+            }
+        with self._lock:
+            if self._loading or self._active_inferences > 0:
+                return {
+                    "status": "busy",
+                    "mode": self._current_mode,
+                    "loading": self._loading,
+                    "active_inferences": self._active_inferences,
+                }
+            if self._model is None and not self._loaded:
+                return {"status": "already_unloaded"}
+            previous_mode = self._current_mode
+            self._unload_locked(reason="on-demand")
+            return {
+                "status": "unloaded",
+                "previous_mode": previous_mode,
+            }
 
     def _idle_monitor(self) -> None:
         while True:
@@ -468,8 +497,10 @@ class ModelManager:
 
     @contextmanager
     def use_model(self, mode: str):
-        """Hold an active inference lease on the model so idle unload cannot race."""
+        """Hold an exclusive inference lease on the model so inference and unload never race."""
         with self._lock:
+            while self._active_inferences > 0:
+                self._lock.wait()
             self._touch()
             self._ensure_model_locked(mode)
             self._active_inferences += 1
@@ -499,4 +530,4 @@ class ModelManager:
         return LANGUAGES
 
     def get_profiles(self):
-        return PROFILES
+        return load_all_profiles(self.config.profiles_file)

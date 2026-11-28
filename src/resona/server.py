@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from mcp.server import Server
-from mcp.types import TextContent, Tool
+from mcp.types import CallToolResult, TextContent, Tool
 
 from resona.config import ResonaConfig
 from resona.engine import JobStore, ResonaEngine
@@ -16,6 +17,17 @@ from resona.model_manager import ModelManager
 logger = logging.getLogger("resona")
 
 _default_app: Optional[Server] = None
+
+
+def _json_result(payload: Any) -> list[TextContent]:
+    return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+
+
+def _error_result(message: str) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps({"error": message}))],
+        isError=True,
+    )
 
 
 def _generation_schema(
@@ -39,7 +51,59 @@ def _generation_schema(
         },
         "output_path": {
             "type": "string",
-            "description": "Optional exact WAV output file path (single utterance only).",
+            "description": "Optional exact output file path (single utterance or concatenated output).",
+        },
+        "format": {
+            "type": "string",
+            "description": "Output audio format: wav, flac, ogg, mp3, or opus (default: inferred from output_path or wav).",
+        },
+        "normalize": {
+            "type": "boolean",
+            "description": "Whether to peak-normalize output audio (defaults to server config).",
+        },
+        "trim_silence": {
+            "type": "boolean",
+            "description": "Whether to trim leading and trailing silence (defaults to server config).",
+        },
+        "seed": {
+            "type": "integer",
+            "description": "Optional RNG seed for reproducible synthesis.",
+        },
+        "temperature": {
+            "type": "number",
+            "description": "Sampling temperature >= 0 (0 enables deterministic greedy decoding).",
+        },
+        "top_p": {
+            "type": "number",
+            "description": "Nucleus sampling probability in (0, 1].",
+        },
+        "top_k": {
+            "type": "integer",
+            "description": "Top-k sampling cutoff >= 0.",
+        },
+        "repetition_penalty": {
+            "type": "number",
+            "description": "Repetition penalty > 0.",
+        },
+        "max_new_tokens": {
+            "type": "integer",
+            "description": "Maximum number of new tokens to generate (>= 1).",
+        },
+        "chunk": {
+            "type": "boolean",
+            "description": "Split long text on paragraph/sentence boundaries before synthesis.",
+        },
+        "max_chars": {
+            "type": "integer",
+            "description": "Maximum characters per chunk when chunk=true (>= 20, default: 400).",
+        },
+        "concatenate": {
+            "type": "boolean",
+            "description": "Join generated clips into a single file (defaults to true when chunk=true).",
+        },
+        "pause_ms": {
+            "type": "integer",
+            "description": "Silence gap in milliseconds between concatenated clips (>= 0, default: 250).",
         },
     }
     return {
@@ -108,19 +172,27 @@ def create_mcp_server(
             ),
             Tool(
                 name="voice_clone",
-                description="Clone any voice from a 3-second reference audio and synthesize new speech in that voice.",
+                description="Clone a voice from a reference audio file or reuse a saved voice prompt.",
                 inputSchema=_generation_schema(
                     {
+                        "voice": {
+                            "type": "string",
+                            "description": "Saved voice name to reuse (mutually exclusive with ref_audio).",
+                        },
                         "ref_audio": {
                             "type": "string",
-                            "description": "Path or URL to reference audio file (WAV, MP3, etc.)",
+                            "description": "Path or URL to reference audio file (WAV, MP3, etc.). Mutually exclusive with voice.",
                         },
                         "ref_text": {
                             "type": "string",
-                            "description": "Exact transcription of what is spoken in the reference audio",
+                            "description": "Exact transcription of what is spoken in the reference audio (required unless x_vector_only_mode=true or voice is set).",
+                        },
+                        "x_vector_only_mode": {
+                            "type": "boolean",
+                            "description": "Use speaker embedding only without requiring ref_text (default: false).",
                         },
                     },
-                    ["text", "language", "ref_audio", "ref_text"],
+                    ["text", "language"],
                 ),
             ),
             Tool(
@@ -183,6 +255,82 @@ def create_mcp_server(
                     },
                 },
             ),
+            Tool(
+                name="unload",
+                description="Unload the currently loaded model from GPU/CPU memory when idle.",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="save_voice",
+                description="Save a reusable voice clone prompt from reference audio or from a natural-language voice description (design-then-clone).",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Unique voice name matching [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}.",
+                        },
+                        "ref_audio": {
+                            "type": "string",
+                            "description": "Path or URL to reference audio (mutually exclusive with instruct).",
+                        },
+                        "ref_text": {
+                            "type": "string",
+                            "description": "Transcript of reference audio (required with ref_audio unless x_vector_only_mode=true).",
+                        },
+                        "x_vector_only_mode": {
+                            "type": "boolean",
+                            "description": "Extract speaker embedding only without requiring ref_text (default: false).",
+                        },
+                        "instruct": {
+                            "type": "string",
+                            "description": "Natural-language voice description for design-then-clone (mutually exclusive with ref_audio).",
+                        },
+                        "sample_text": {
+                            "type": "string",
+                            "description": "Optional sample text spoken when creating a design-then-clone reference clip.",
+                        },
+                        "language": {
+                            "type": "string",
+                            "description": "Language for design-then-clone or metadata (default: English).",
+                        },
+                    },
+                    "required": ["name"],
+                },
+            ),
+            Tool(
+                name="list_voices",
+                description="List all saved reusable voice clone prompts and their metadata.",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="delete_voice",
+                description="Delete a saved voice clone prompt by name.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Saved voice name to delete.",
+                        }
+                    },
+                    "required": ["name"],
+                },
+            ),
+            Tool(
+                name="inspect_audio",
+                description="Inspect an audio file's properties and any embedded Resona recreation metadata.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Path to the audio file to inspect.",
+                        }
+                    },
+                    "required": ["path"],
+                },
+            ),
         ]
 
     @server.call_tool()
@@ -190,38 +338,63 @@ def create_mcp_server(
         args = arguments or {}
         try:
             if name == "list_speakers":
-                return [TextContent(type="text", text=json.dumps(engine.get_speakers(), indent=2))]
+                return _json_result(engine.get_speakers())
 
             if name == "list_languages":
-                return [TextContent(type="text", text=json.dumps(engine.get_languages(), indent=2))]
+                return _json_result(engine.get_languages())
 
             if name == "list_profiles":
                 profiles = engine.get_profiles(
                     tag=args.get("tag"),
                     language=args.get("language"),
                 )
-                return [TextContent(type="text", text=json.dumps(profiles, indent=2))]
+                return _json_result(profiles)
 
             if name == "check_job":
                 results = job_store.check_job(args["paths"])
-                return [TextContent(type="text", text=json.dumps(results, indent=2))]
+                return _json_result(results)
 
             if name == "model_status":
-                return [TextContent(type="text", text=json.dumps(engine.model_status(), indent=2))]
+                return _json_result(engine.model_status())
 
             if name == "preload":
                 result = job_store.submit_preload(args.get("mode", "custom_voice"))
-                return [TextContent(type="text", text=json.dumps(result, indent=2))]
+                return _json_result(result)
+
+            if name == "unload":
+                return _json_result(job_store.unload())
+
+            if name == "save_voice":
+                result = await asyncio.to_thread(
+                    engine.save_voice,
+                    args["name"],
+                    ref_audio=args.get("ref_audio"),
+                    ref_text=args.get("ref_text"),
+                    x_vector_only_mode=args.get("x_vector_only_mode", False),
+                    instruct=args.get("instruct"),
+                    sample_text=args.get("sample_text"),
+                    language=args.get("language", "English"),
+                )
+                return _json_result(result)
+
+            if name == "list_voices":
+                return _json_result(engine.list_voices())
+
+            if name == "delete_voice":
+                return _json_result(engine.delete_voice(args["name"]))
+
+            if name == "inspect_audio":
+                return _json_result(engine.inspect_audio(args["path"]))
 
             if name in ("custom_voice", "voice_design", "voice_clone"):
                 result = job_store.submit_generation(name, args)
-                return [TextContent(type="text", text=json.dumps(result, indent=2))]
+                return _json_result(result)
 
-            return [TextContent(type="text", text=f"Unknown tool: {name}")]
+            return _error_result(f"Unknown tool: {name}")
 
         except Exception as exc:
             logger.exception("Error in tool %s", name)
-            return [TextContent(type="text", text=f"Error: {exc}")]
+            return _error_result(str(exc))
 
     return server
 

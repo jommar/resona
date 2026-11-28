@@ -1,7 +1,8 @@
-# Speakers, Languages & Profiles
+# Speakers, Languages, Profiles & Saved Voices
 
-Run `resona speakers`, `resona languages`, or `resona profiles` (or the
-corresponding MCP tools) to inspect the catalog locally without loading a model.
+Run `resona speakers`, `resona languages`, `resona profiles`, or
+`resona voices list` (or the corresponding MCP tools) to inspect the catalog
+and saved voices locally without loading a model or importing `torch`.
 
 ## Built-in Speakers (9)
 
@@ -50,3 +51,70 @@ Explicit speaker, language, or instruct arguments override individual profile fi
 
 Run `resona profiles --tag <tag> --language <lang>` for full speaker, instruct,
 and tag details.
+
+## User-Defined Voice Profiles
+
+Define custom profiles (or override built-in ones) in a TOML or JSON file.
+Resona checks `RESONA_PROFILES_FILE` first, then
+`~/.config/resona/profiles.toml`, then `~/.config/resona/profiles.json`.
+Profile loading uses the Python standard library only (`tomllib`/`json`) so
+`resona profiles` stays instant without importing `torch`.
+
+Each entry must specify a valid built-in `speaker` and `language` (invalid
+entries raise `ValueError`), with optional `instruct`, `description`, and
+`tags`:
+
+```toml
+# ~/.config/resona/profiles.toml
+[brand_narrator]
+speaker = "Aiden"
+language = "English"
+instruct = "Calm, clear product narrator at a steady pace"
+description = "Product demo narrator"
+tags = ["narration", "custom"]
+```
+
+User profiles merge over built-in profiles and work everywhere built-in
+profiles do (CLI `-p`, MCP `custom_voice` / `list_profiles`, HTTP
+`/api/profiles`, and `/v1/audio/speech`).
+
+## Saved Voice Clone Prompts & Design-Then-Clone
+
+Save reusable voice clone prompts once and synthesize new lines across sessions
+without re-encoding reference audio. Saved voices are stored under
+`RESONA_VOICES_DIR` (default `~/.config/resona/voices/<name>/`) using
+pickle-free `prompt.safetensors` + `meta.json` (plus `ref.wav` for
+design-then-clone voices). Voice names must match
+`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`.
+
+Two ways to create a saved voice:
+
+1. **From reference audio:**
+   ```bash
+   # Full ICL clone (highest fidelity, requires transcript)
+   resona voices save alice --ref-audio alice.wav --ref-text "Exact transcript."
+
+   # Transcript-free clone (speaker embedding only)
+   resona voices save bob --ref-audio bob.wav --x-vector-only
+   ```
+2. **Design-then-clone (requires `1.7B`):**
+   Synthesize a reference clip from a natural-language voice description using
+   `voice_design`, extract its clone prompt with `voice_clone`, and persist both
+   so future lines keep the exact same voice:
+   ```bash
+   resona voices save warm_host \
+     -i "Warm, articulate female podcast host in her 30s" \
+     --sample-text "Welcome back to the show, let's dive right in." \
+     -l English
+   ```
+
+Reuse a saved voice via CLI (`resona clone "New line" --voice warm_host`), MCP
+(`voice_clone` with `voice: "warm_host"`), HTTP (`/api/generate/voice_clone`),
+or the OpenAI-compatible endpoint (`POST /v1/audio/speech` with
+`"voice": "warm_host"`).
+
+Manage saved voices via CLI (`resona voices list|save|delete`), MCP
+(`list_voices`, `save_voice`, `delete_voice`), or HTTP (`GET/POST /api/voices`,
+`DELETE /api/voices/{name}`). Because speaker embedding dimensions differ
+between `0.6B` and `1.7B`, saved voices must be used with the same `model_size`
+they were created with.

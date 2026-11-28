@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import mimetypes
 from pathlib import Path
 from typing import Any, Optional
 
@@ -11,28 +13,35 @@ from mcp.server.sse import SseServerTransport
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 
 from resona import __version__
+from resona.audio import AUDIO_CONTENT_TYPES
 from resona.config import ResonaConfig
 from resona.engine import JobStore, ResonaEngine
 from resona.model_manager import ModelManager
 from resona.server import create_mcp_server
+from resona.voices import VOICE_NAME_RE
 
 
 class _UnsupportedMediaTypeError(Exception):
     pass
 
 
+class _PathEscapeError(Exception):
+    pass
+
+
 class _RejectApiOriginMiddleware:
-    """Reject cross-origin browser requests to /api/* to prevent CSRF."""
+    """Reject cross-origin browser requests to /api/* and /v1/* to prevent CSRF."""
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope.get("path", "").startswith("/api/"):
+        path = scope.get("path", "")
+        if scope["type"] == "http" and (path.startswith("/api/") or path.startswith("/v1/")):
             headers = dict(scope.get("headers") or ())
             if b"origin" in headers:
                 response = JSONResponse(
@@ -73,6 +82,99 @@ def _validate_output_paths_within_root(body: dict[str, Any], allowed_root: Path)
             raise ValueError(f"'{field}' must be a string")
         if val and not Path(val).resolve().is_relative_to(root):
             raise ValueError(f"'{field}' must be within the configured output directory")
+
+
+def _resolve_scoped_output_file(raw_path: str, output_dir: Path) -> Path:
+    if not raw_path or not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError("Invalid file path")
+    rel = Path(raw_path)
+    if raw_path.startswith("/") or rel.is_absolute():
+        raise ValueError("Absolute file paths are not allowed")
+    if ".." in rel.parts:
+        raise _PathEscapeError("Path traversal is not allowed")
+
+    root = output_dir.resolve()
+    resolved = (root / rel).resolve()
+    if not resolved.is_relative_to(root) or resolved == root:
+        raise _PathEscapeError("Requested path is outside the output directory")
+    if not resolved.exists() or not resolved.is_file():
+        raise FileNotFoundError("File not found")
+    return resolved
+
+
+def _as_single_list(value: Any) -> Any:
+    if isinstance(value, str):
+        return [value]
+    return value
+
+
+def _resolve_speech_request(
+    engine: ResonaEngine,
+    body: dict[str, Any],
+) -> tuple[str, dict[str, Any], str]:
+    text_input = body.get("input")
+    if not isinstance(text_input, str) or not text_input.strip():
+        raise ValueError("'input' must be a non-empty string")
+
+    response_format = body.get("response_format")
+    if response_format is None:
+        response_format = "mp3"
+    elif not isinstance(response_format, str):
+        raise ValueError("'response_format' must be a string")
+
+    voice = body.get("voice")
+    if voice is None:
+        voice = "Ryan"
+    elif not isinstance(voice, str) or not voice.strip():
+        raise ValueError("'voice' must be a non-empty string")
+
+    raw_language = body.get("language")
+    raw_instruct = body.get("instruct")
+    gen_args: dict[str, Any] = {"text": [text_input]}
+
+    if VOICE_NAME_RE.fullmatch(voice) and engine.voice_store.exists(voice):
+        mode = "voice_clone"
+        gen_args["voice"] = voice
+        gen_args["language"] = (
+            _as_single_list(raw_language) if raw_language is not None else ["English"]
+        )
+    elif voice in engine.get_profiles():
+        mode = "custom_voice"
+        gen_args["profile"] = voice
+        if raw_language is not None:
+            gen_args["language"] = _as_single_list(raw_language)
+        if raw_instruct is not None:
+            gen_args["instruct"] = _as_single_list(raw_instruct)
+    elif voice in engine.get_speakers():
+        mode = "custom_voice"
+        gen_args["speaker"] = [voice]
+        gen_args["language"] = (
+            _as_single_list(raw_language) if raw_language is not None else ["English"]
+        )
+        if raw_instruct is not None:
+            gen_args["instruct"] = _as_single_list(raw_instruct)
+    else:
+        raise ValueError(
+            f"Unknown voice '{voice}'. Expected a saved voice, profile, or built-in speaker."
+        )
+
+    for key in (
+        "seed",
+        "temperature",
+        "top_p",
+        "top_k",
+        "repetition_penalty",
+        "max_new_tokens",
+        "normalize",
+        "trim_silence",
+        "chunk",
+        "max_chars",
+        "pause_ms",
+    ):
+        if key in body and body[key] is not None:
+            gen_args[key] = body[key]
+
+    return mode, gen_args, response_format
 
 
 def create_http_app(
@@ -154,6 +256,90 @@ def create_http_app(
         except (ValueError, OSError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
+    async def handle_unload(_request: Request):
+        result = engine.unload()
+        status_code = 409 if result.get("status") == "busy" else 200
+        return JSONResponse(result, status_code=status_code)
+
+    async def handle_list_voices(_request: Request):
+        return JSONResponse(engine.list_voices())
+
+    async def handle_save_voice(request: Request):
+        try:
+            body = await _read_json_object(request)
+            result = await asyncio.to_thread(
+                engine.save_voice,
+                body.get("name"),
+                ref_audio=body.get("ref_audio"),
+                ref_text=body.get("ref_text"),
+                x_vector_only_mode=(
+                    False
+                    if body.get("x_vector_only_mode") is None
+                    else body.get("x_vector_only_mode")
+                ),
+                instruct=body.get("instruct"),
+                sample_text=body.get("sample_text"),
+                language="English" if body.get("language") is None else body.get("language"),
+            )
+            return JSONResponse(result, status_code=201)
+        except _UnsupportedMediaTypeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=415)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def handle_delete_voice(request: Request):
+        name = request.path_params["name"]
+        try:
+            result = engine.delete_voice(name)
+            return JSONResponse(result)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def handle_get_file(request: Request):
+        raw_path = request.path_params.get("file_path", "")
+        try:
+            resolved = _resolve_scoped_output_file(raw_path, engine.manager.output_dir)
+        except _PathEscapeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+
+        ext = resolved.suffix.lstrip(".").lower()
+        media_type = (
+            AUDIO_CONTENT_TYPES.get(ext)
+            or mimetypes.guess_type(str(resolved))[0]
+            or "application/octet-stream"
+        )
+        return FileResponse(resolved, media_type=media_type)
+
+    async def handle_openai_speech(request: Request):
+        try:
+            body = await _read_json_object(request)
+            mode, gen_args, response_format = _resolve_speech_request(engine, body)
+            result = await asyncio.to_thread(
+                engine.synthesize_in_memory,
+                mode,
+                gen_args,
+                response_format=response_format,
+            )
+            return Response(
+                content=result["audio"],
+                media_type=result["content_type"],
+                headers={
+                    "X-Resona-Sample-Rate": str(result["sample_rate"]),
+                    "X-Resona-Duration-Seconds": str(result["duration_seconds"]),
+                    "X-Resona-Format": str(result["format"]),
+                },
+            )
+        except _UnsupportedMediaTypeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=415)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     return Starlette(
         routes=[
             Route("/sse", endpoint=handle_sse, methods=["GET"]),
@@ -164,8 +350,14 @@ def create_http_app(
             Route("/api/languages", endpoint=handle_languages, methods=["GET"]),
             Route("/api/profiles", endpoint=handle_profiles, methods=["GET"]),
             Route("/api/preload", endpoint=handle_preload, methods=["POST"]),
+            Route("/api/unload", endpoint=handle_unload, methods=["POST"]),
+            Route("/api/voices", endpoint=handle_list_voices, methods=["GET"]),
+            Route("/api/voices", endpoint=handle_save_voice, methods=["POST"]),
+            Route("/api/voices/{name}", endpoint=handle_delete_voice, methods=["DELETE"]),
+            Route("/api/files/{file_path:path}", endpoint=handle_get_file, methods=["GET"]),
             Route("/api/generate/{mode}", endpoint=handle_generate, methods=["POST"]),
             Route("/api/jobs/check", endpoint=handle_check_jobs, methods=["POST"]),
+            Route("/v1/audio/speech", endpoint=handle_openai_speech, methods=["POST"]),
         ],
         middleware=[Middleware(_RejectApiOriginMiddleware)],
     )
