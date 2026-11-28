@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tomllib
 from pathlib import Path
@@ -89,6 +90,112 @@ LANGUAGES: list[str] = [
 ]
 
 
+def validate_mode(mode: object) -> str:
+    """Validate that mode is one of VALID_MODES and return it."""
+    if not isinstance(mode, str) or mode not in VALID_MODES:
+        raise ValueError(
+            f"Invalid mode '{mode}'. Valid modes: {', '.join(VALID_MODES)}"
+        )
+    return mode
+
+
+def validate_language(
+    language: object,
+    *,
+    index: Optional[int] = None,
+    context: Optional[str] = None,
+) -> str:
+    """Validate that language is one of LANGUAGES and return it."""
+    if not isinstance(language, str) or language not in LANGUAGES:
+        available = ", ".join(LANGUAGES)
+        if context is not None:
+            raise ValueError(
+                f"{context} has invalid language {language!r}. "
+                f"Available languages: {available}"
+            )
+        idx_suffix = f" at index {index}" if index is not None else ""
+        raise ValueError(
+            f"Invalid language '{language}'{idx_suffix}. "
+            f"Valid languages: {available}"
+        )
+    return language
+
+
+def validate_model_mode(
+    mode: str,
+    model_size: str,
+    *,
+    include_hint: bool = False,
+    allow_unknown_size: bool = False,
+) -> dict[str, str]:
+    """Validate that mode is supported for model_size and return the size's model map."""
+    models = MODEL_MAP.get(model_size, {})
+    if not models and allow_unknown_size:
+        return models
+    if mode not in models:
+        available = list(models.keys())
+        hint = " Try RESONA_MODEL_SIZE=1.7B." if include_hint else ""
+        raise ValueError(
+            f"Mode '{mode}' not available at {model_size}. "
+            f"Available: {available}.{hint}"
+        )
+    return models
+
+
+def validate_int(
+    value: object,
+    name: str,
+    *,
+    min_value: Optional[int] = None,
+) -> int:
+    """Validate a non-bool integer with an optional inclusive lower bound."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        if min_value is not None:
+            raise ValueError(f"'{name}' must be an integer >= {min_value}")
+        raise ValueError(f"'{name}' must be an integer")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"'{name}' must be an integer >= {min_value}")
+    return value
+
+
+def validate_number(
+    value: object,
+    name: str,
+    *,
+    min_value: Optional[float] = None,
+    exclusive_min: Optional[float] = None,
+    max_value: Optional[float] = None,
+) -> float:
+    """Validate a finite non-bool number with optional bounds and return float."""
+    is_valid = (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+    if is_valid:
+        num = float(value)
+        if min_value is not None and num < min_value:
+            is_valid = False
+        if exclusive_min is not None and num <= exclusive_min:
+            is_valid = False
+        if max_value is not None and num > max_value:
+            is_valid = False
+        if is_valid:
+            return num
+
+    if exclusive_min is not None and max_value is not None:
+        raise ValueError(f"'{name}' must be a number in ({exclusive_min}, {max_value}]")
+    if exclusive_min is not None:
+        raise ValueError(f"'{name}' must be a number > {exclusive_min}")
+    if min_value is not None and max_value is not None:
+        raise ValueError(f"'{name}' must be a number in [{min_value}, {max_value}]")
+    if min_value is not None:
+        raise ValueError(f"'{name}' must be a number >= {min_value}")
+    if max_value is not None:
+        raise ValueError(f"'{name}' must be a number <= {max_value}")
+    raise ValueError(f"'{name}' must be a finite number")
+
+
 def _resolve_profiles_file(profiles_file: Optional[str | Path] = None) -> Optional[Path]:
     """Locate the configured or default user profiles file, if present."""
     if profiles_file is not None:
@@ -147,13 +254,7 @@ def _validate_user_profile(name: str, entry: object) -> dict:
             f"Available speakers: {available}"
         )
 
-    language = entry.get("language")
-    if not isinstance(language, str) or language not in LANGUAGES:
-        available = ", ".join(LANGUAGES)
-        raise ValueError(
-            f"Profile '{name}' has invalid language {language!r}. "
-            f"Available languages: {available}"
-        )
+    language = validate_language(entry.get("language"), context=f"Profile '{name}'")
 
     instruct = entry.get("instruct", "")
     if not isinstance(instruct, str):

@@ -18,7 +18,14 @@ from typing import Optional
 
 import numpy as np
 
-from resona.catalog import LANGUAGES, MODEL_MAP, SPEAKERS, VALID_MODES, load_all_profiles
+from resona.catalog import (
+    LANGUAGES,
+    MODEL_MAP,
+    SPEAKERS,
+    VALID_MODES,
+    load_all_profiles,
+    validate_model_mode,
+)
 from resona.config import ResonaConfig
 from resona.profiles import PROFILES
 
@@ -208,6 +215,17 @@ def _quiet_import_sox_if_missing() -> None:
         os.close(saved_fd)
 
 
+def _empty_cuda_cache() -> None:
+    """Release cached CUDA memory if torch and CUDA are available."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 class ModelManager:
     def __init__(
         self,
@@ -285,13 +303,7 @@ class ModelManager:
         self._model = None
         self._current_mode = None
         self._loaded = False
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+        _empty_cuda_cache()
         if reason == "idle":
             logger.info("Model unloaded after %.0fs idle", self.config.max_idle_seconds)
         else:
@@ -342,13 +354,7 @@ class ModelManager:
                     self._unload_locked()
 
     def _get_model_path(self, mode: str) -> str:
-        models = MODEL_MAP.get(self._size, {})
-        if mode not in models:
-            available = list(models.keys())
-            raise ValueError(
-                f"Mode '{mode}' not available at {self._size}. "
-                f"Available: {available}. Try RESONA_MODEL_SIZE=1.7B."
-            )
+        models = validate_model_mode(mode, self._size, include_hint=True)
         env_key = f"RESONA_MODEL_{mode.upper()}_PATH"
         return os.environ.get(env_key, models[mode])
 
@@ -357,7 +363,8 @@ class ModelManager:
         self._loaded = False
         self._last_error = None
         try:
-            logger.info("Loading %s model: %s", mode, self._get_model_path(mode))
+            model_path = self._get_model_path(mode)
+            logger.info("Loading %s model: %s", mode, model_path)
             with suppress_noise():
                 import torch
                 if "qwen_tts" not in sys.modules and not logger.isEnabledFor(logging.INFO):
@@ -378,7 +385,7 @@ class ModelManager:
 
                 try:
                     self._model = Qwen3TTSModel.from_pretrained(
-                        self._get_model_path(mode),
+                        model_path,
                         **load_kwargs,
                     )
                 except TypeError:
@@ -390,7 +397,7 @@ class ModelManager:
                         )
                         load_kwargs.pop("attn_implementation", None)
                         self._model = Qwen3TTSModel.from_pretrained(
-                            self._get_model_path(mode),
+                            model_path,
                             **load_kwargs,
                         )
                     else:
@@ -488,10 +495,7 @@ class ModelManager:
                 del self._model
                 self._model = None
                 self._loaded = False
-                import torch
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                _empty_cuda_cache()
             self._load_model(mode)
             break
 

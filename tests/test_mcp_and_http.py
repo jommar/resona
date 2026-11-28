@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
 
 import mcp.types as mcp_types
-from starlette.testclient import TestClient
 
-from conftest import FakeModelManager, FakeTTSModel, write_test_wav
+from conftest import (
+    async_poll_until,
+    extract_voice_names,
+    make_engine_and_store,
+    make_http_client,
+    poll_until,
+    write_test_wav,
+)
 
 
 EXPECTED_MCP_TOOLS = {
@@ -29,18 +34,6 @@ EXPECTED_MCP_TOOLS = {
     "delete_voice",
     "inspect_audio",
 }
-
-
-def _make_engine_and_store(tmp_path: Path):
-    from resona.config import ResonaConfig
-    from resona.engine import JobStore, ResonaEngine
-
-    cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-    model = FakeTTSModel()
-    manager = FakeModelManager(output_dir=tmp_path / "out", model=model, config=cfg)
-    engine = ResonaEngine(manager, config=cfg)
-    store = JobStore(engine, start_cleanup=False)
-    return engine, store, model
 
 
 async def _mcp_list_tools(server):
@@ -63,27 +56,11 @@ async def _mcp_call_tool_raw(server, name: str, arguments: dict):
     return await server.request_handlers[mcp_types.CallToolRequest](req)
 
 
-def _extract_voice_names(payload) -> set[str]:
-    if isinstance(payload, dict):
-        if "voices" in payload and isinstance(payload["voices"], (list, dict)):
-            return _extract_voice_names(payload["voices"])
-        return set(payload.keys())
-    if isinstance(payload, list):
-        names: set[str] = set()
-        for item in payload:
-            if isinstance(item, dict) and "name" in item:
-                names.add(str(item["name"]))
-            elif isinstance(item, str):
-                names.add(item)
-        return names
-    return set()
-
-
 class TestMcpParity:
     def test_list_tools_and_all_nine_handlers(self, tmp_path: Path):
         from resona.server import create_mcp_server
 
-        engine, store, _ = _make_engine_and_store(tmp_path)
+        engine, store, _ = make_engine_and_store(tmp_path)
         server = create_mcp_server(engine=engine, job_store=store)
         ref_wav = write_test_wav(tmp_path / "ref.wav")
 
@@ -136,13 +113,12 @@ class TestMcpParity:
             assert len(vc_res["files"]) == 1
 
             all_paths = cv_res["files"] + vd_res["files"] + vc_res["files"]
-            deadline = time.monotonic() + 5.0
-            check_res = {}
-            while time.monotonic() < deadline:
-                check_res = await _mcp_call_tool(server, "check_job", {"paths": all_paths})
-                if all(check_res[p]["status"] == "done" for p in all_paths):
-                    break
-                await asyncio.sleep(0.02)
+
+            async def _all_done():
+                res = await _mcp_call_tool(server, "check_job", {"paths": all_paths})
+                return res if all(res[p]["status"] == "done" for p in all_paths) else None
+
+            check_res = await async_poll_until(_all_done, description="mcp generation jobs")
             assert all(check_res[p]["status"] == "done" for p in all_paths)
 
         asyncio.run(_exercise())
@@ -151,15 +127,11 @@ class TestMcpParity:
 class TestHttpApi:
     def test_health_catalog_generation_jobs_and_sse_routes(self, tmp_path: Path):
         from resona.catalog import LANGUAGES, SPEAKERS
-        from resona.http_api import create_http_app
 
-        engine, store, _ = _make_engine_and_store(tmp_path)
-        starlette_app = create_http_app(engine=engine, job_store=store)
+        client, _, _ = make_http_client(tmp_path)
 
-        route_paths = {getattr(r, "path", None) for r in starlette_app.routes}
+        route_paths = {getattr(r, "path", None) for r in client.app.routes}
         assert "/sse" in route_paths
-
-        client = TestClient(starlette_app)
 
         health = client.get("/health")
         assert health.status_code == 200
@@ -206,22 +178,17 @@ class TestHttpApi:
         check_bad = client.post("/api/jobs/check", json={})
         assert check_bad.status_code == 400
 
-        deadline = time.monotonic() + 5.0
-        check_data = {}
-        while time.monotonic() < deadline:
+        def _check_done():
             resp = client.post("/api/jobs/check", json={"paths": files})
             assert resp.status_code == 200
-            check_data = resp.json()
-            if check_data[files[0]]["status"] == "done":
-                break
-            time.sleep(0.02)
+            data = resp.json()
+            return data if data[files[0]]["status"] == "done" else None
+
+        check_data = poll_until(_check_done, description="http custom_voice job")
         assert check_data[files[0]]["status"] == "done"
 
     def test_api_rejects_origin_header_and_non_json_content_type(self, tmp_path: Path):
-        from resona.http_api import create_http_app
-
-        engine, store, _ = _make_engine_and_store(tmp_path)
-        client = TestClient(create_http_app(engine=engine, job_store=store))
+        client, _, _ = make_http_client(tmp_path)
 
         origin_headers = {"Origin": "https://evil.example"}
         assert client.get("/api/status", headers=origin_headers).status_code == 403
@@ -279,10 +246,7 @@ class TestHttpApi:
         )
 
     def test_api_generate_rejects_paths_outside_output_dir(self, tmp_path: Path):
-        from resona.http_api import create_http_app
-
-        engine, store, _ = _make_engine_and_store(tmp_path)
-        client = TestClient(create_http_app(engine=engine, job_store=store))
+        client, engine, _ = make_http_client(tmp_path)
 
         outside_file = tmp_path / "escape.wav"
         outside_dir = tmp_path / "outside_dir"
@@ -327,7 +291,7 @@ class TestHttpApi:
 def test_mcp_errors_return_is_error_true(tmp_path: Path):
     from resona.server import create_mcp_server
 
-    engine, store, _ = _make_engine_and_store(tmp_path)
+    engine, store, _ = make_engine_and_store(tmp_path)
     server = create_mcp_server(engine=engine, job_store=store)
 
     async def _exercise():
@@ -351,7 +315,7 @@ def test_mcp_errors_return_is_error_true(tmp_path: Path):
 def test_mcp_unload_tool(tmp_path: Path):
     from resona.server import create_mcp_server
 
-    engine, store, _ = _make_engine_and_store(tmp_path)
+    engine, store, _ = make_engine_and_store(tmp_path)
     server = create_mcp_server(engine=engine, job_store=store)
 
     async def _exercise():
@@ -386,11 +350,10 @@ def test_mcp_unload_tool(tmp_path: Path):
     asyncio.run(_exercise())
 
 
-def test_mcp_saved_voice_tools(monkeypatch, tmp_path: Path):
+def test_mcp_saved_voice_tools(voices_dir: Path, tmp_path: Path):
     from resona.server import create_mcp_server
 
-    monkeypatch.setenv("RESONA_VOICES_DIR", str(tmp_path / "voices"))
-    engine, store, _ = _make_engine_and_store(tmp_path)
+    engine, store, _ = make_engine_and_store(tmp_path, voices_dir=voices_dir)
     server = create_mcp_server(engine=engine, job_store=store)
     ref_wav = write_test_wav(tmp_path / "ref.wav")
 
@@ -409,7 +372,7 @@ def test_mcp_saved_voice_tools(monkeypatch, tmp_path: Path):
         res_list = await _mcp_call_tool_raw(server, "list_voices", {})
         assert not res_list.root.isError
         voices_payload = json.loads(res_list.root.content[0].text)
-        assert "alice" in _extract_voice_names(voices_payload)
+        assert "alice" in extract_voice_names(voices_payload)
 
         res_clone = await _mcp_call_tool_raw(
             server,
@@ -421,13 +384,11 @@ def test_mcp_saved_voice_tools(monkeypatch, tmp_path: Path):
         files = clone_payload["files"]
         assert len(files) == 1
 
-        deadline = time.monotonic() + 5.0
-        check_res = {}
-        while time.monotonic() < deadline:
-            check_res = await _mcp_call_tool(server, "check_job", {"paths": files})
-            if check_res[files[0]]["status"] == "done":
-                break
-            await asyncio.sleep(0.02)
+        async def _clone_done():
+            res = await _mcp_call_tool(server, "check_job", {"paths": files})
+            return res if res[files[0]]["status"] == "done" else None
+
+        check_res = await async_poll_until(_clone_done, description="mcp voice_clone job")
         assert check_res[files[0]]["status"] == "done"
 
         res_delete = await _mcp_call_tool_raw(server, "delete_voice", {"name": "alice"})
@@ -436,7 +397,7 @@ def test_mcp_saved_voice_tools(monkeypatch, tmp_path: Path):
         res_list_after = await _mcp_call_tool_raw(server, "list_voices", {})
         assert not res_list_after.root.isError
         voices_after = json.loads(res_list_after.root.content[0].text)
-        assert "alice" not in _extract_voice_names(voices_after)
+        assert "alice" not in extract_voice_names(voices_after)
 
     asyncio.run(_exercise())
 
@@ -444,7 +405,7 @@ def test_mcp_saved_voice_tools(monkeypatch, tmp_path: Path):
 def test_mcp_inspect_audio_tool(tmp_path: Path):
     from resona.server import create_mcp_server
 
-    engine, store, _ = _make_engine_and_store(tmp_path)
+    engine, store, _ = make_engine_and_store(tmp_path)
     server = create_mcp_server(engine=engine, job_store=store)
     out_wav = tmp_path / "out" / "inspected.wav"
     engine.synthesize(

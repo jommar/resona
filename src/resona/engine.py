@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,11 +21,14 @@ from resona.audio import (
 )
 from resona.catalog import (
     LANGUAGES,
-    MODEL_MAP,
     SPEAKERS,
-    VALID_MODES,
     filter_profiles,
     resolve_profile,
+    validate_int,
+    validate_language,
+    validate_mode,
+    validate_model_mode,
+    validate_number,
 )
 from resona.config import ResonaConfig
 from resona.model_manager import ModelManager, post_process_audio, suppress_noise
@@ -59,6 +61,10 @@ def _write_audio_to_paths(
             fut.result()
 
 
+def _duration_seconds(wav: Any, sr: int) -> float:
+    return round(len(wav) / sr, 4) if sr > 0 else 0.0
+
+
 def _expand_profile_fields(
     arguments: dict[str, Any],
     count: int,
@@ -77,16 +83,10 @@ def _expand_profile_fields(
     if isinstance(profile_arg, str):
         if not profile_arg:
             return speaker, language, instruct, None
-        profile = resolve_profile(profile_arg, profiles_file=profiles_file)
-        if not speaker:
-            speaker = [profile["speaker"]] * count
-        if not language:
-            language = [profile["language"]] * count
-        if not instruct:
-            instruct = [profile["instruct"]] * count
-        return speaker, language, instruct, [profile_arg] * count
-
-    if isinstance(profile_arg, list):
+        profile_names = [profile_arg] * count
+        single = resolve_profile(profile_arg, profiles_file=profiles_file)
+        resolved = [single] * count
+    elif isinstance(profile_arg, list):
         if not profile_arg:
             return speaker, language, instruct, None
         if len(profile_arg) != count:
@@ -95,16 +95,18 @@ def _expand_profile_fields(
             )
         if not all(isinstance(name, str) and name for name in profile_arg):
             raise ValueError("'profile' elements must be non-empty strings")
-        resolved = [resolve_profile(name, profiles_file=profiles_file) for name in profile_arg]
-        if not speaker:
-            speaker = [p["speaker"] for p in resolved]
-        if not language:
-            language = [p["language"] for p in resolved]
-        if not instruct:
-            instruct = [p["instruct"] for p in resolved]
-        return speaker, language, instruct, list(profile_arg)
+        profile_names = list(profile_arg)
+        resolved = [resolve_profile(name, profiles_file=profiles_file) for name in profile_names]
+    else:
+        raise ValueError("'profile' must be a profile name string or list of profile names")
 
-    raise ValueError("'profile' must be a profile name string or list of profile names")
+    if not speaker:
+        speaker = [p["speaker"] for p in resolved]
+    if not language:
+        language = [p["language"] for p in resolved]
+    if not instruct:
+        instruct = [p["instruct"] for p in resolved]
+    return speaker, language, instruct, profile_names
 
 
 def _validate_optional_bool(arguments: dict[str, Any], key: str, default: bool) -> bool:
@@ -119,57 +121,20 @@ def _validate_optional_bool(arguments: dict[str, Any], key: str, default: bool) 
 def _validate_generation_controls(arguments: dict[str, Any]) -> dict[str, Any]:
     controls: dict[str, Any] = {}
 
-    seed = arguments.get("seed")
-    if seed is not None:
-        if not isinstance(seed, int) or isinstance(seed, bool):
-            raise ValueError("'seed' must be an integer")
-        controls["seed"] = seed
-
-    temperature = arguments.get("temperature")
-    if temperature is not None:
-        if (
-            not isinstance(temperature, (int, float))
-            or isinstance(temperature, bool)
-            or not math.isfinite(temperature)
-            or temperature < 0
-        ):
-            raise ValueError("'temperature' must be a number >= 0")
-        controls["temperature"] = float(temperature)
-
-    top_p = arguments.get("top_p")
-    if top_p is not None:
-        if (
-            not isinstance(top_p, (int, float))
-            or isinstance(top_p, bool)
-            or not math.isfinite(top_p)
-            or top_p <= 0
-            or top_p > 1
-        ):
-            raise ValueError("'top_p' must be a number in (0, 1]")
-        controls["top_p"] = float(top_p)
-
-    top_k = arguments.get("top_k")
-    if top_k is not None:
-        if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 0:
-            raise ValueError("'top_k' must be an integer >= 0")
-        controls["top_k"] = top_k
-
-    repetition_penalty = arguments.get("repetition_penalty")
-    if repetition_penalty is not None:
-        if (
-            not isinstance(repetition_penalty, (int, float))
-            or isinstance(repetition_penalty, bool)
-            or not math.isfinite(repetition_penalty)
-            or repetition_penalty <= 0
-        ):
-            raise ValueError("'repetition_penalty' must be a number > 0")
-        controls["repetition_penalty"] = float(repetition_penalty)
-
-    max_new_tokens = arguments.get("max_new_tokens")
-    if max_new_tokens is not None:
-        if not isinstance(max_new_tokens, int) or isinstance(max_new_tokens, bool) or max_new_tokens < 1:
-            raise ValueError("'max_new_tokens' must be an integer >= 1")
-        controls["max_new_tokens"] = max_new_tokens
+    if (seed := arguments.get("seed")) is not None:
+        controls["seed"] = validate_int(seed, "seed")
+    if (temperature := arguments.get("temperature")) is not None:
+        controls["temperature"] = validate_number(temperature, "temperature", min_value=0)
+    if (top_p := arguments.get("top_p")) is not None:
+        controls["top_p"] = validate_number(top_p, "top_p", exclusive_min=0, max_value=1)
+    if (top_k := arguments.get("top_k")) is not None:
+        controls["top_k"] = validate_int(top_k, "top_k", min_value=0)
+    if (repetition_penalty := arguments.get("repetition_penalty")) is not None:
+        controls["repetition_penalty"] = validate_number(
+            repetition_penalty, "repetition_penalty", exclusive_min=0
+        )
+    if (max_new_tokens := arguments.get("max_new_tokens")) is not None:
+        controls["max_new_tokens"] = validate_int(max_new_tokens, "max_new_tokens", min_value=1)
 
     return controls
 
@@ -276,10 +241,7 @@ class ResonaEngine:
         *,
         allow_pcm: bool = False,
     ) -> dict[str, Any]:
-        if not isinstance(mode, str) or mode not in VALID_MODES:
-            raise ValueError(
-                f"Invalid mode '{mode}'. Valid modes: {', '.join(VALID_MODES)}"
-            )
+        mode = validate_mode(mode)
 
         text = arguments.get("text", [])
         if not text or not isinstance(text, list) or not all(isinstance(t, str) for t in text):
@@ -300,12 +262,11 @@ class ResonaEngine:
 
         chunk = _validate_optional_bool(arguments, "chunk", False)
         raw_max_chars = arguments.get("max_chars")
-        if raw_max_chars is None:
-            max_chars = 400
-        else:
-            if not isinstance(raw_max_chars, int) or isinstance(raw_max_chars, bool) or raw_max_chars < 20:
-                raise ValueError("'max_chars' must be an integer >= 20")
-            max_chars = raw_max_chars
+        max_chars = (
+            400
+            if raw_max_chars is None
+            else validate_int(raw_max_chars, "max_chars", min_value=20)
+        )
 
         raw_concat = arguments.get("concatenate")
         if raw_concat is None:
@@ -316,12 +277,11 @@ class ResonaEngine:
             concatenate = raw_concat
 
         raw_pause_ms = arguments.get("pause_ms")
-        if raw_pause_ms is None:
-            pause_ms = 250
-        else:
-            if not isinstance(raw_pause_ms, int) or isinstance(raw_pause_ms, bool) or raw_pause_ms < 0:
-                raise ValueError("'pause_ms' must be an integer >= 0")
-            pause_ms = raw_pause_ms
+        pause_ms = (
+            250
+            if raw_pause_ms is None
+            else validate_int(raw_pause_ms, "pause_ms", min_value=0)
+        )
 
         normalize = _validate_optional_bool(arguments, "normalize", self.config.normalize)
         trim_silence = _validate_optional_bool(arguments, "trim_silence", self.config.trim_silence)
@@ -353,12 +313,7 @@ class ResonaEngine:
                 f"'text' length ({count}) must match 'language' length ({len(language)})"
             )
         for i, lang in enumerate(language):
-            if not isinstance(lang, str) or lang not in LANGUAGES:
-                idx_suffix = f" at index {i}" if count > 1 else ""
-                raise ValueError(
-                    f"Invalid language '{lang}'{idx_suffix}. "
-                    f"Valid languages: {', '.join(LANGUAGES)}"
-                )
+            validate_language(lang, index=i if count > 1 else None)
 
         normalized: dict[str, Any] = {
             "text": list(text),
@@ -600,7 +555,7 @@ class ResonaEngine:
 
         metas: list[dict[str, Any]] = []
         for idx, wav in enumerate(processed):
-            duration_seconds = round(len(wav) / sr, 4) if sr > 0 else 0.0
+            duration_seconds = _duration_seconds(wav, sr)
             if is_concat:
                 text_val = "\n\n".join(norm["text"])
                 lang_val = norm["language"][0]
@@ -653,14 +608,17 @@ class ResonaEngine:
             metas.append(meta)
         return metas
 
-    def synthesize(
+    def _run_synthesis_pipeline(
         self,
         mode: str,
-        arguments: dict[str, Any],
-        files: Optional[list[str]] = None,
+        norm: dict[str, Any],
         on_stage: Optional[Callable[[str], None]] = None,
-    ) -> dict[str, Any]:
-        norm = self.validate_generation_args(mode, arguments)
+        *,
+        files: Optional[list[str]] = None,
+        resolve_paths: bool = False,
+        single_output: bool = False,
+        include_metadata: bool = True,
+    ) -> tuple[list[Any], int, list[dict[str, Any]], list[str]]:
         voice_prompt: Optional[list[Any]] = None
         if mode == "voice_clone" and norm.get("voice"):
             voice_prompt, _ = self.voice_store.load_prompt(
@@ -669,18 +627,18 @@ class ResonaEngine:
             )
 
         expanded = _expand_chunks(norm)
-        output_count = 1 if norm.get("concatenate", False) else len(expanded["text"])
-        target_files = (
-            list(files)
-            if files is not None
-            else self.resolve_output_paths(
+        target_files: list[str] = []
+        if files is not None:
+            target_files = list(files)
+        elif resolve_paths:
+            output_count = 1 if norm.get("concatenate", False) else len(expanded["text"])
+            target_files = self.resolve_output_paths(
                 mode,
                 count=output_count,
                 output_dir=norm.get("output_dir"),
                 out_path=norm.get("out_path"),
                 fmt=norm["format"],
             )
-        )
 
         wavs, sr = self._run_model_inference(
             mode,
@@ -690,7 +648,29 @@ class ResonaEngine:
             on_stage=on_stage,
         )
         processed = self._post_process_waveforms(wavs, sr, norm)
-        metadata_list = self._build_metadata_for_outputs(mode, norm, expanded, processed, sr)
+        outputs = [processed[0]] if single_output else processed
+        metadata_list = (
+            self._build_metadata_for_outputs(mode, norm, expanded, outputs, sr)
+            if include_metadata
+            else []
+        )
+        return outputs, sr, metadata_list, target_files
+
+    def synthesize(
+        self,
+        mode: str,
+        arguments: dict[str, Any],
+        files: Optional[list[str]] = None,
+        on_stage: Optional[Callable[[str], None]] = None,
+    ) -> dict[str, Any]:
+        norm = self.validate_generation_args(mode, arguments)
+        processed, sr, metadata_list, target_files = self._run_synthesis_pipeline(
+            mode,
+            norm,
+            on_stage=on_stage,
+            files=files,
+            resolve_paths=True,
+        )
 
         if on_stage is not None:
             on_stage("writing_files")
@@ -705,9 +685,8 @@ class ResonaEngine:
 
         file_metadata: dict[str, dict[str, Any]] = {}
         for path, wav in zip(target_files, processed):
-            duration_seconds = round(len(wav) / sr, 4) if sr > 0 else 0.0
             file_metadata[path] = {
-                "duration_seconds": duration_seconds,
+                "duration_seconds": _duration_seconds(wav, sr),
                 "sample_rate": sr,
                 "format": norm["format"],
                 "size_bytes": Path(path).stat().st_size,
@@ -734,29 +713,17 @@ class ResonaEngine:
         if req.get("concatenate") is None:
             req["concatenate"] = True
         norm = self.validate_generation_args(mode, req, allow_pcm=True)
+        fmt = norm["format"]
 
-        voice_prompt: Optional[list[Any]] = None
-        if mode == "voice_clone" and norm.get("voice"):
-            voice_prompt, _ = self.voice_store.load_prompt(
-                norm["voice"],
-                expected_model_size=self.manager.model_size,
-            )
-
-        expanded = _expand_chunks(norm)
-        wavs, sr = self._run_model_inference(
+        outputs, sr, metadata_list, _ = self._run_synthesis_pipeline(
             mode,
             norm,
-            expanded,
-            voice_prompt=voice_prompt,
+            single_output=True,
+            include_metadata=(fmt != "pcm"),
         )
-        processed = self._post_process_waveforms(wavs, sr, norm)
-        wav = processed[0]
-        fmt = norm["format"]
-        duration_seconds = round(len(wav) / sr, 4) if sr > 0 else 0.0
-
-        meta = None
-        if fmt != "pcm":
-            meta = self._build_metadata_for_outputs(mode, norm, expanded, [wav], sr)[0]
+        wav = outputs[0]
+        meta = metadata_list[0] if metadata_list else None
+        duration_seconds = _duration_seconds(wav, sr)
 
         audio_bytes = encode_audio_bytes(wav, sr, fmt, metadata=meta)
         return {
@@ -819,16 +786,8 @@ class ResonaEngine:
                 ref_text=ref_text or None,
             )
 
-        if not isinstance(language, str) or language not in LANGUAGES:
-            raise ValueError(
-                f"Invalid language '{language}'. Valid languages: {', '.join(LANGUAGES)}"
-            )
-        available = MODEL_MAP.get(self.manager.model_size, {})
-        if available and "voice_design" not in available:
-            raise ValueError(
-                f"Mode 'voice_design' is not available at {self.manager.model_size}. "
-                f"Available: {list(available.keys())}."
-            )
+        validate_language(language)
+        validate_model_mode("voice_design", self.manager.model_size, allow_unknown_size=True)
 
         effective_text = (
             sample_text.strip()
@@ -1083,17 +1042,8 @@ class JobStore:
         return self.engine.unload()
 
     def submit_preload(self, mode: str = "custom_voice") -> dict[str, Any]:
-        if not isinstance(mode, str) or mode not in VALID_MODES:
-            raise ValueError(
-                f"Invalid mode '{mode}'. Valid modes: {', '.join(VALID_MODES)}"
-            )
-        size = self.engine.manager.model_size
-        available = MODEL_MAP.get(size, {})
-        if available and mode not in available:
-            raise ValueError(
-                f"Mode '{mode}' not available at {size}. "
-                f"Available: {list(available.keys())}."
-            )
+        mode = validate_mode(mode)
+        validate_model_mode(mode, self.engine.manager.model_size, allow_unknown_size=True)
 
         if self.engine.manager.is_loading:
             return {
@@ -1120,3 +1070,18 @@ class JobStore:
                 self.engine.manager.preload(mode)
         except Exception:
             logger.exception("Preload failed for %s", mode)
+
+
+def create_runtime(
+    engine: Optional[ResonaEngine] = None,
+    job_store: Optional[JobStore] = None,
+    *,
+    start_cleanup: bool = True,
+) -> tuple[ResonaEngine, JobStore]:
+    """Construct or complete a (ResonaEngine, JobStore) runtime pair."""
+    if engine is None:
+        cfg = ResonaConfig.from_env()
+        engine = ResonaEngine(ModelManager(config=cfg), config=cfg)
+    if job_store is None:
+        job_store = JobStore(engine, start_cleanup=start_cleanup)
+    return engine, job_store

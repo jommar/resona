@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import sys
 import threading
 import time
-import types
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -18,43 +15,17 @@ from typer.testing import CliRunner
 from conftest import (
     FakeModelManager,
     FakeTTSModel,
+    extract_voice_names,
     find_free_port,
+    install_fake_qwen,
+    make_engine_and_store,
+    make_padded_tone,
     run_asgi_server,
     write_test_wav,
 )
 
 
 runner = CliRunner()
-
-
-@dataclass
-class _FakeVoiceClonePromptItem:
-    ref_code: Any = None
-    ref_spk_embedding: Any = None
-    x_vector_only_mode: bool = False
-    icl_mode: bool = True
-    ref_text: str | None = None
-
-
-def _install_fake_qwen(monkeypatch, model: FakeTTSModel) -> None:
-    fake_qwen = types.ModuleType("qwen_tts")
-    fake_qwen.__path__ = []
-    fake_qwen.Qwen3TTSModel = types.SimpleNamespace(from_pretrained=lambda *a, **kw: model)
-
-    fake_inference = types.ModuleType("qwen_tts.inference")
-    fake_inference.__path__ = []
-
-    fake_model_mod = types.ModuleType("qwen_tts.inference.qwen3_tts_model")
-    fake_model_mod.VoiceClonePromptItem = _FakeVoiceClonePromptItem
-
-    fake_qwen.inference = fake_inference
-    fake_inference.qwen3_tts_model = fake_model_mod
-
-    monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
-    monkeypatch.setitem(sys.modules, "qwen_tts.inference", fake_inference)
-    monkeypatch.setitem(sys.modules, "qwen_tts.inference.qwen3_tts_model", fake_model_mod)
-    monkeypatch.setenv("RESONA_DEVICE", "cpu")
-    monkeypatch.setenv("RESONA_WARMUP", "0")
 
 
 class TestCliCatalog:
@@ -96,7 +67,7 @@ class TestCliLocalGeneration:
         from resona.cli import app
 
         model = FakeTTSModel()
-        _install_fake_qwen(monkeypatch, model)
+        install_fake_qwen(monkeypatch, model, set_env=True)
         out_file = tmp_path / "spoken.wav"
 
         res = runner.invoke(
@@ -123,9 +94,7 @@ class TestCliLocalGeneration:
         from resona.cli import app
 
         sr = 16000
-        silence = np.zeros(int(sr * 0.5), dtype=np.float32)
-        signal = np.full(int(sr * 0.2), 0.02, dtype=np.float32)
-        padded_low_wav = np.concatenate([silence, signal, silence])
+        padded_low_wav = make_padded_tone(sr, duration_s=0.2, amplitude=0.02, dc=True)
         raw_rms = float(np.sqrt(np.mean(padded_low_wav ** 2)))
 
         class PaddedLowTTSModel(FakeTTSModel):
@@ -133,7 +102,7 @@ class TestCliLocalGeneration:
                 return [padded_low_wav.copy() for _ in range(count)]
 
         model = PaddedLowTTSModel(sample_rate=sr)
-        _install_fake_qwen(monkeypatch, model)
+        install_fake_qwen(monkeypatch, model, set_env=True)
 
         # -f / --file with blank lines ignored
         lines_file = tmp_path / "lines.txt"
@@ -193,7 +162,7 @@ class TestCliLocalGeneration:
         from resona.cli import app
 
         model = FakeTTSModel()
-        _install_fake_qwen(monkeypatch, model)
+        install_fake_qwen(monkeypatch, model, set_env=True)
 
         design_out = tmp_path / "design.wav"
         res_design = runner.invoke(
@@ -226,7 +195,7 @@ class TestCliLocalGeneration:
     def test_invalid_speaker_and_language_show_inline_valid_options(self, monkeypatch, tmp_path: Path):
         from resona.cli import app
 
-        _install_fake_qwen(monkeypatch, FakeTTSModel())
+        install_fake_qwen(monkeypatch, FakeTTSModel(), set_env=True)
 
         res_spk = runner.invoke(
             app, ["speak", "Hello", "--speaker", "Nobody", "-o", str(tmp_path / "bad.wav")]
@@ -279,19 +248,15 @@ class TestCliServerRouting:
         self, monkeypatch, tmp_path: Path
     ):
         from resona.cli import app
-        from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
         from resona.http_api import create_http_app
 
-        server_model = FakeTTSModel()
-        server_cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "srv_out", warmup=False)
-        server_mgr = FakeModelManager(output_dir=tmp_path / "srv_out", model=server_model, config=server_cfg)
-        server_engine = ResonaEngine(server_mgr, config=server_cfg)
-        server_store = JobStore(server_engine, start_cleanup=False)
+        server_engine, server_store, server_model = make_engine_and_store(
+            tmp_path, output_dir=tmp_path / "srv_out"
+        )
         http_app = create_http_app(engine=server_engine, job_store=server_store)
 
         local_model = FakeTTSModel()
-        _install_fake_qwen(monkeypatch, local_model)
+        install_fake_qwen(monkeypatch, local_model, set_env=True)
         monkeypatch.delenv("RESONA_SERVER", raising=False)
 
         with run_asgi_server(http_app) as base_url:
@@ -346,14 +311,9 @@ class TestCliServerRouting:
 class TestCliLifecycleAndPlay:
     def test_status_preload_job_against_live_and_offline_server(self, tmp_path: Path):
         from resona.cli import app
-        from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
         from resona.http_api import create_http_app
 
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "srv_out", warmup=False)
-        mgr = FakeModelManager(output_dir=tmp_path / "srv_out", model=FakeTTSModel(), config=cfg)
-        engine = ResonaEngine(mgr, config=cfg)
-        store = JobStore(engine, start_cleanup=False)
+        engine, store, _ = make_engine_and_store(tmp_path, output_dir=tmp_path / "srv_out")
         http_app = create_http_app(engine=engine, job_store=store)
 
         with run_asgi_server(http_app) as base_url:
@@ -396,13 +356,12 @@ class TestCliLifecycleAndPlay:
         assert res_offline.exit_code == 1
 
         # Errored job exits 1.
-        err_mgr = FakeModelManager(
-            output_dir=tmp_path / "err_out",
+        err_engine, err_store, _ = make_engine_and_store(
+            tmp_path,
             model=FakeTTSModel(fail_with=RuntimeError("synth failed")),
-            config=cfg,
+            output_dir=tmp_path / "err_out",
         )
-        err_store = JobStore(ResonaEngine(err_mgr, config=cfg), start_cleanup=False)
-        err_app = create_http_app(engine=ResonaEngine(err_mgr, config=cfg), job_store=err_store)
+        err_app = create_http_app(engine=err_engine, job_store=err_store)
         with run_asgi_server(err_app) as err_url:
             submitted = err_store.submit_generation(
                 "custom_voice",
@@ -417,8 +376,6 @@ class TestCliLifecycleAndPlay:
 
     def test_preload_wait_waits_for_requested_mode_when_another_mode_loaded(self, tmp_path: Path):
         from resona.cli import app
-        from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
         from resona.http_api import create_http_app
 
         class DelayedSwitchManager(FakeModelManager):
@@ -427,14 +384,14 @@ class TestCliLifecycleAndPlay:
                     time.sleep(0.15)
                 return super().preload(mode)
 
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "srv_out", warmup=False)
-        mgr = DelayedSwitchManager(output_dir=tmp_path / "srv_out", model=FakeTTSModel(), config=cfg)
+        mgr = DelayedSwitchManager(output_dir=tmp_path / "srv_out", model=FakeTTSModel())
         mgr.preload("custom_voice")
         assert mgr.is_loaded is True
         assert mgr.current_mode == "custom_voice"
 
-        engine = ResonaEngine(mgr, config=cfg)
-        store = JobStore(engine, start_cleanup=False)
+        engine, store, _ = make_engine_and_store(
+            tmp_path, manager=mgr, output_dir=tmp_path / "srv_out"
+        )
         http_app = create_http_app(engine=engine, job_store=store)
 
         with run_asgi_server(http_app) as base_url:
@@ -461,17 +418,13 @@ class TestCliLifecycleAndPlay:
     ):
         from resona.cli import app
         from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
         from resona.http_api import create_http_app
         from resona.model_manager import ModelManager
 
         def fail_load(*_args, **_kwargs):
             raise RuntimeError("simulated OOM loading model")
 
-        fake_qwen = types.SimpleNamespace(
-            Qwen3TTSModel=types.SimpleNamespace(from_pretrained=fail_load)
-        )
-        monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+        install_fake_qwen(monkeypatch, fail_load)
 
         cfg = ResonaConfig.from_env(
             device="cpu",
@@ -480,8 +433,9 @@ class TestCliLifecycleAndPlay:
             warmup=False,
         )
         mgr = ModelManager(config=cfg, enable_idle_unload=False)
-        engine = ResonaEngine(mgr, config=cfg)
-        store = JobStore(engine, start_cleanup=False)
+        engine, store, _ = make_engine_and_store(
+            tmp_path, manager=mgr, output_dir=tmp_path / "srv_out"
+        )
         http_app = create_http_app(engine=engine, job_store=store)
 
         result_box: list = []
@@ -516,7 +470,7 @@ class TestCliLifecycleAndPlay:
         import shutil
         from resona.cli import app
 
-        _install_fake_qwen(monkeypatch, FakeTTSModel())
+        install_fake_qwen(monkeypatch, FakeTTSModel(), set_env=True)
         monkeypatch.setattr(shutil, "which", lambda _name: None)
 
         out_file = tmp_path / "play.wav"
@@ -555,22 +509,6 @@ class TestEntrypointCompat:
         entry.main()
         assert mock_serve.await_count == 0
         mock_serve_sse.assert_awaited_once_with("0.0.0.0", 9191)
-
-
-def _extract_voice_names(payload) -> set[str]:
-    if isinstance(payload, dict):
-        if "voices" in payload and isinstance(payload["voices"], (list, dict)):
-            return _extract_voice_names(payload["voices"])
-        return set(payload.keys())
-    if isinstance(payload, list):
-        names: set[str] = set()
-        for item in payload:
-            if isinstance(item, dict) and "name" in item:
-                names.add(str(item["name"]))
-            elif isinstance(item, str):
-                names.add(item)
-        return names
-    return set()
 
 
 def test_server_flag_forwarding_and_local_only_rejection(tmp_path: Path):
@@ -629,15 +567,13 @@ def test_server_flag_forwarding_and_local_only_rejection(tmp_path: Path):
 
 def test_cli_unload_command(tmp_path: Path):
     from resona.cli import app
-    from resona.config import ResonaConfig
-    from resona.engine import JobStore, ResonaEngine
     from resona.http_api import create_http_app
 
-    cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "srv_out", warmup=False)
-    mgr = FakeModelManager(output_dir=tmp_path / "srv_out", model=FakeTTSModel(), config=cfg)
+    mgr = FakeModelManager(output_dir=tmp_path / "srv_out", model=FakeTTSModel())
     mgr.preload("custom_voice")
-    engine = ResonaEngine(mgr, config=cfg)
-    store = JobStore(engine, start_cleanup=False)
+    engine, store, _ = make_engine_and_store(
+        tmp_path, manager=mgr, output_dir=tmp_path / "srv_out"
+    )
     http_app = create_http_app(engine=engine, job_store=store)
 
     with run_asgi_server(http_app) as base_url:
@@ -655,12 +591,11 @@ def test_cli_unload_command(tmp_path: Path):
             mgr._active_inferences = 0
 
 
-def test_cli_saved_voice_commands(monkeypatch, tmp_path: Path):
+def test_cli_saved_voice_commands(monkeypatch, tmp_path: Path, voices_dir: Path):
     from resona.cli import app
 
-    monkeypatch.setenv("RESONA_VOICES_DIR", str(tmp_path / "voices"))
     model = FakeTTSModel()
-    _install_fake_qwen(monkeypatch, model)
+    install_fake_qwen(monkeypatch, model, set_env=True)
     ref_wav = write_test_wav(tmp_path / "ref.wav")
     out_wav = tmp_path / "cloned_alice.wav"
 
@@ -681,7 +616,7 @@ def test_cli_saved_voice_commands(monkeypatch, tmp_path: Path):
 
     res_list = runner.invoke(app, ["voices", "list", "--json"])
     assert res_list.exit_code == 0, res_list.stderr
-    assert "alice" in _extract_voice_names(json.loads(res_list.stdout))
+    assert "alice" in extract_voice_names(json.loads(res_list.stdout))
 
     res_clone = runner.invoke(
         app,
@@ -698,7 +633,7 @@ def test_cli_clone_x_vector_only_flag(monkeypatch, tmp_path: Path):
     from resona.cli import app
 
     model = FakeTTSModel()
-    _install_fake_qwen(monkeypatch, model)
+    install_fake_qwen(monkeypatch, model, set_env=True)
     ref_wav = write_test_wav(tmp_path / "ref.wav")
     out_wav = tmp_path / "xvec.wav"
 
@@ -716,7 +651,7 @@ def test_cli_generation_controls_flags(monkeypatch, tmp_path: Path):
     from resona.cli import app
 
     model = FakeTTSModel()
-    _install_fake_qwen(monkeypatch, model)
+    install_fake_qwen(monkeypatch, model, set_env=True)
     out_wav = tmp_path / "sampled.wav"
 
     res = runner.invoke(
@@ -755,7 +690,7 @@ def test_cli_chunk_and_concatenate_flags(monkeypatch, tmp_path: Path):
     from resona.cli import app
 
     model = FakeTTSModel()
-    _install_fake_qwen(monkeypatch, model)
+    install_fake_qwen(monkeypatch, model, set_env=True)
     out_wav = tmp_path / "chunked.wav"
     long_text = (
         "First sentence is long enough to contribute meaningfully to the total length. "
@@ -790,7 +725,7 @@ def test_cli_inspect_audio_fast_path_and_errors(monkeypatch, tmp_path: Path):
     from resona.cli import app
 
     model = FakeTTSModel()
-    _install_fake_qwen(monkeypatch, model)
+    install_fake_qwen(monkeypatch, model, set_env=True)
     resona_wav = tmp_path / "spoken.wav"
     res_gen = runner.invoke(
         app,

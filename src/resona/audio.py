@@ -121,19 +121,32 @@ def _prepare_waveform(wav: Any) -> tuple[Any, int]:
     return audio, channels
 
 
-def _encode_wav_bytes(audio: Any, sr: int, channels: int) -> bytes:
+def _write_soundfile_target(
+    target: str | io.BytesIO,
+    audio: Any,
+    sr: int,
+    channels: int,
+    fmt: str,
+    comment: str | None = None,
+) -> None:
     import soundfile as sf
 
-    buf = io.BytesIO()
+    sf_kwargs = _SOUNDFILE_WRITE_KWARGS[fmt]
     with sf.SoundFile(
-        buf,
+        target,
         mode="w",
         samplerate=sr,
         channels=channels,
-        format="WAV",
-        subtype="PCM_16",
+        **sf_kwargs,
     ) as handle:
+        if comment is not None:
+            handle.comment = comment
         handle.write(audio)
+
+
+def _encode_wav_bytes(audio: Any, sr: int, channels: int) -> bytes:
+    buf = io.BytesIO()
+    _write_soundfile_target(buf, audio, sr, channels, "wav")
     return buf.getvalue()
 
 
@@ -143,6 +156,42 @@ def _ffmpeg_codec_args(fmt: str) -> list[str]:
     if fmt == "opus":
         return ["-c:a", "libopus", "-b:a", "96k"]
     raise ValueError(f"ffmpeg fallback does not support format '{fmt}'")
+
+
+def _encode_via_ffmpeg(
+    audio: Any,
+    sr: int,
+    channels: int,
+    fmt: str,
+    comment: str | None,
+    *,
+    out_path: Path | None = None,
+) -> bytes:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise ValueError(
+            f"Audio format '{fmt}' requires 'ffmpeg', which was not found on PATH."
+        )
+
+    wav_bytes = _encode_wav_bytes(audio, sr, channels)
+    cmd = [ffmpeg]
+    if out_path is not None:
+        cmd.append("-y")
+    cmd.extend(["-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0"])
+    cmd.extend(_ffmpeg_codec_args(fmt))
+    if comment is not None:
+        cmd.extend(["-metadata", f"comment={comment}"])
+    if out_path is not None:
+        cmd.append(str(out_path.resolve()))
+    else:
+        container = "mp3" if fmt == "mp3" else "ogg"
+        cmd.extend(["-f", container, "pipe:1"])
+
+    proc = subprocess.run(cmd, input=wav_bytes, capture_output=True, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg failed encoding '{fmt}': {err}")
+    return proc.stdout
 
 
 def _serialize_metadata(metadata: dict[str, Any] | None) -> str | None:
@@ -160,8 +209,6 @@ def write_audio_file(
     metadata: dict[str, Any] | None = None,
 ) -> Path:
     """Write audio samples to disk in the requested format, optionally embedding metadata."""
-    import soundfile as sf
-
     out_path = Path(path)
     resolved_fmt = validate_output_format(fmt, out_path=out_path, allow_pcm=False)
     audio, channels = _prepare_waveform(wav)
@@ -170,36 +217,10 @@ def write_audio_file(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if _can_soundfile_encode(resolved_fmt):
-        sf_kwargs = _SOUNDFILE_WRITE_KWARGS[resolved_fmt]
-        with sf.SoundFile(
-            str(out_path),
-            mode="w",
-            samplerate=sr,
-            channels=channels,
-            **sf_kwargs,
-        ) as handle:
-            if comment is not None:
-                handle.comment = comment
-            handle.write(audio)
+        _write_soundfile_target(str(out_path), audio, sr, channels, resolved_fmt, comment)
         return out_path
 
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise ValueError(
-            f"Audio format '{resolved_fmt}' requires 'ffmpeg', which was not found on PATH."
-        )
-
-    wav_bytes = _encode_wav_bytes(audio, sr, channels)
-    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0"]
-    cmd.extend(_ffmpeg_codec_args(resolved_fmt))
-    if comment is not None:
-        cmd.extend(["-metadata", f"comment={comment}"])
-    cmd.append(str(out_path.resolve()))
-
-    proc = subprocess.run(cmd, input=wav_bytes, capture_output=True, check=False)
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg failed encoding '{resolved_fmt}': {err}")
+    _encode_via_ffmpeg(audio, sr, channels, resolved_fmt, comment, out_path=out_path)
     return out_path
 
 
@@ -212,7 +233,6 @@ def encode_audio_bytes(
 ) -> bytes:
     """Encode audio samples into in-memory bytes in the requested format."""
     import numpy as np
-    import soundfile as sf
 
     resolved_fmt = validate_output_format(fmt, allow_pcm=True)
     audio, channels = _prepare_waveform(wav)
@@ -224,38 +244,10 @@ def encode_audio_bytes(
     comment = _serialize_metadata(metadata)
     if _can_soundfile_encode(resolved_fmt):
         buf = io.BytesIO()
-        sf_kwargs = _SOUNDFILE_WRITE_KWARGS[resolved_fmt]
-        with sf.SoundFile(
-            buf,
-            mode="w",
-            samplerate=sr,
-            channels=channels,
-            **sf_kwargs,
-        ) as handle:
-            if comment is not None:
-                handle.comment = comment
-            handle.write(audio)
+        _write_soundfile_target(buf, audio, sr, channels, resolved_fmt, comment)
         return buf.getvalue()
 
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise ValueError(
-            f"Audio format '{resolved_fmt}' requires 'ffmpeg', which was not found on PATH."
-        )
-
-    wav_bytes = _encode_wav_bytes(audio, sr, channels)
-    container = "mp3" if resolved_fmt == "mp3" else "ogg"
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0"]
-    cmd.extend(_ffmpeg_codec_args(resolved_fmt))
-    if comment is not None:
-        cmd.extend(["-metadata", f"comment={comment}"])
-    cmd.extend(["-f", container, "pipe:1"])
-
-    proc = subprocess.run(cmd, input=wav_bytes, capture_output=True, check=False)
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg failed encoding '{resolved_fmt}': {err}")
-    return proc.stdout
+    return _encode_via_ffmpeg(audio, sr, channels, resolved_fmt, comment)
 
 
 def _split_long_segment(segment: str, max_chars: int) -> list[str]:
@@ -648,31 +640,17 @@ def _extract_metadata_with_fallbacks(
     return None, None
 
 
-def read_audio_metadata(path: str | Path) -> dict[str, Any] | None:
-    """Read embedded Resona recreation metadata from an audio file, or return None."""
-    import soundfile as sf
-
-    file_path = Path(path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"Audio file not found: {file_path}")
-    if not file_path.is_file():
-        raise ValueError(f"Not a file: {file_path}")
-
-    sf_comment: str | None = None
-    sf_readable = False
-    try:
-        with sf.SoundFile(str(file_path), mode="r") as handle:
-            sf_readable = True
-            sf_comment = handle.comment
-    except Exception:
-        sf_readable = False
-
-    meta, _ = _extract_metadata_with_fallbacks(file_path, sf_comment, sf_readable)
-    return meta
-
-
-def inspect_audio_file(path: str | Path) -> dict[str, Any]:
-    """Return audio properties and any embedded Resona metadata without importing torch."""
+def _probe_soundfile_metadata(
+    path: str | Path,
+) -> tuple[
+    Path,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    bool,
+    str,
+    int,
+    float,
+]:
     import soundfile as sf
 
     file_path = Path(path)
@@ -700,6 +678,20 @@ def inspect_audio_file(path: str | Path) -> dict[str, Any]:
         sf_readable = False
 
     metadata, probe = _extract_metadata_with_fallbacks(file_path, sf_comment, sf_readable)
+    return file_path, metadata, probe, sf_readable, fmt, sample_rate, duration_seconds
+
+
+def read_audio_metadata(path: str | Path) -> dict[str, Any] | None:
+    """Read embedded Resona recreation metadata from an audio file, or return None."""
+    _, metadata, _, _, _, _, _ = _probe_soundfile_metadata(path)
+    return metadata
+
+
+def inspect_audio_file(path: str | Path) -> dict[str, Any]:
+    """Return audio properties and any embedded Resona metadata without importing torch."""
+    file_path, metadata, probe, sf_readable, fmt, sample_rate, duration_seconds = (
+        _probe_soundfile_metadata(path)
+    )
 
     if not sf_readable:
         if probe is None:

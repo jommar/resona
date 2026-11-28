@@ -12,7 +12,7 @@ def _parse_bool(value: str) -> bool:
     return value.strip().lower() in ("1", "true", "yes")
 
 
-def _default_voices_dir() -> Path:
+def default_voices_dir() -> Path:
     return Path.home() / ".config" / "resona" / "voices"
 
 
@@ -29,7 +29,7 @@ class ResonaConfig:
     idle_check_ms: float = 5000.0
     attn_impl: Optional[str] = None
     warmup: bool = True
-    voices_dir: Path = field(default_factory=_default_voices_dir)
+    voices_dir: Path = field(default_factory=default_voices_dir)
     profiles_file: Optional[Path] = None
 
     @classmethod
@@ -57,7 +57,7 @@ class ResonaConfig:
             "attn_impl": attn_env or None,
             "warmup": _parse_bool(os.environ.get("RESONA_WARMUP", "1")),
             "voices_dir": (
-                Path(voices_env).expanduser() if voices_env else _default_voices_dir()
+                Path(voices_env).expanduser() if voices_env else default_voices_dir()
             ),
             "profiles_file": (
                 Path(profiles_env).expanduser() if profiles_env else None

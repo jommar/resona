@@ -7,44 +7,20 @@ import time
 from pathlib import Path
 
 import httpx
-from starlette.testclient import TestClient
 
-from conftest import FakeModelManager, FakeTTSModel, run_asgi_server, write_test_wav
-
-
-def _make_engine_and_store(tmp_path: Path, model: FakeTTSModel | None = None):
-    from resona.config import ResonaConfig
-    from resona.engine import JobStore, ResonaEngine
-
-    cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-    active_model = model or FakeTTSModel()
-    manager = FakeModelManager(output_dir=tmp_path / "out", model=active_model, config=cfg)
-    engine = ResonaEngine(manager, config=cfg)
-    store = JobStore(engine, start_cleanup=False)
-    return engine, store, active_model
-
-
-def _extract_voice_names(payload) -> set[str]:
-    if isinstance(payload, dict):
-        if "voices" in payload and isinstance(payload["voices"], (list, dict)):
-            return _extract_voice_names(payload["voices"])
-        return set(payload.keys())
-    if isinstance(payload, list):
-        names: set[str] = set()
-        for item in payload:
-            if isinstance(item, dict) and "name" in item:
-                names.add(str(item["name"]))
-            elif isinstance(item, str):
-                names.add(item)
-        return names
-    return set()
+from conftest import (
+    FakeTTSModel,
+    extract_voice_names,
+    make_engine_and_store,
+    make_http_client,
+    poll_until,
+    run_asgi_server,
+    write_test_wav,
+)
 
 
 def test_http_unload_endpoint(tmp_path: Path):
-    from resona.http_api import create_http_app
-
-    engine, store, _ = _make_engine_and_store(tmp_path)
-    client = TestClient(create_http_app(engine=engine, job_store=store))
+    client, engine, _ = make_http_client(tmp_path)
 
     engine.manager.preload("custom_voice")
     assert engine.manager.is_loaded is True
@@ -72,12 +48,8 @@ def test_http_unload_endpoint(tmp_path: Path):
     assert resp_origin.status_code == 403
 
 
-def test_http_saved_voice_endpoints(monkeypatch, tmp_path: Path):
-    from resona.http_api import create_http_app
-
-    monkeypatch.setenv("RESONA_VOICES_DIR", str(tmp_path / "voices"))
-    engine, store, _ = _make_engine_and_store(tmp_path)
-    client = TestClient(create_http_app(engine=engine, job_store=store))
+def test_http_saved_voice_endpoints(voices_dir: Path, tmp_path: Path):
+    client, _, _ = make_http_client(tmp_path, voices_dir=voices_dir)
     ref_wav = write_test_wav(tmp_path / "ref.wav")
 
     resp_save = client.post(
@@ -88,7 +60,7 @@ def test_http_saved_voice_endpoints(monkeypatch, tmp_path: Path):
 
     resp_list = client.get("/api/voices")
     assert resp_list.status_code == 200
-    assert "alice" in _extract_voice_names(resp_list.json())
+    assert "alice" in extract_voice_names(resp_list.json())
 
     resp_clone = client.post(
         "/api/generate/voice_clone",
@@ -98,15 +70,13 @@ def test_http_saved_voice_endpoints(monkeypatch, tmp_path: Path):
     files = resp_clone.json()["files"]
     assert len(files) == 1
 
-    deadline = time.monotonic() + 5.0
-    check_data = {}
-    while time.monotonic() < deadline:
+    def _check_done():
         resp_check = client.post("/api/jobs/check", json={"paths": files})
         assert resp_check.status_code == 200
-        check_data = resp_check.json()
-        if check_data[files[0]]["status"] == "done":
-            break
-        time.sleep(0.02)
+        data = resp_check.json()
+        return data if data[files[0]]["status"] == "done" else None
+
+    check_data = poll_until(_check_done, description="http voice_clone job")
     assert check_data[files[0]]["status"] == "done"
 
     resp_delete = client.delete("/api/voices/alice")
@@ -117,10 +87,7 @@ def test_http_saved_voice_endpoints(monkeypatch, tmp_path: Path):
 
 
 def test_get_api_files_serves_scoped_and_blocks_escapes(tmp_path: Path):
-    from resona.http_api import create_http_app
-
-    engine, store, _ = _make_engine_and_store(tmp_path)
-    client = TestClient(create_http_app(engine=engine, job_store=store))
+    client, engine, _ = make_http_client(tmp_path)
 
     top_wav = write_test_wav(engine.manager.output_dir / "sample.wav")
     nested_wav = write_test_wav(engine.manager.output_dir / "sub" / "clip.wav")
@@ -156,12 +123,10 @@ def test_get_api_files_serves_scoped_and_blocks_escapes(tmp_path: Path):
     assert resp_origin.status_code == 403
 
 
-def test_v1_audio_speech_openai_compat_nonblocking_and_csrf(monkeypatch, tmp_path: Path):
+def test_v1_audio_speech_openai_compat_nonblocking_and_csrf(voices_dir: Path, tmp_path: Path):
     from resona.http_api import create_http_app
 
-    monkeypatch.setenv("RESONA_VOICES_DIR", str(tmp_path / "voices"))
-    engine, store, _ = _make_engine_and_store(tmp_path)
-    client = TestClient(create_http_app(engine=engine, job_store=store))
+    client, _, _ = make_http_client(tmp_path, voices_dir=voices_dir)
 
     resp_wav = client.post(
         "/v1/audio/speech",
@@ -226,7 +191,7 @@ def test_v1_audio_speech_openai_compat_nonblocking_and_csrf(monkeypatch, tmp_pat
     assert resp_origin.status_code == 403
     assert "error" in resp_origin.json()
 
-    slow_engine, slow_store, _ = _make_engine_and_store(
+    slow_engine, slow_store, _ = make_engine_and_store(
         tmp_path / "slow", model=FakeTTSModel(delay_s=0.35)
     )
     slow_app = create_http_app(engine=slow_engine, job_store=slow_store)

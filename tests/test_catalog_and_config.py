@@ -215,6 +215,46 @@ class TestConfigAndCatalog:
         assert "httpx" in declared
         assert "safetensors" in declared
 
+    def test_catalog_validators_and_edge_cases(self):
+        from resona.catalog import (
+            validate_int,
+            validate_language,
+            validate_mode,
+            validate_model_mode,
+            validate_number,
+        )
+
+        assert validate_mode("custom_voice") == "custom_voice"
+        with pytest.raises(ValueError):
+            validate_mode("invalid_mode")
+
+        assert validate_language("English") == "English"
+        with pytest.raises(ValueError, match="at index 2"):
+            validate_language("Klingon", index=2)
+        with pytest.raises(ValueError, match="Profile 'bad'"):
+            validate_language("Klingon", context="Profile 'bad'")
+
+        assert "custom_voice" in validate_model_mode("custom_voice", "0.6B")
+        with pytest.raises(ValueError, match="RESONA_MODEL_SIZE=1.7B"):
+            validate_model_mode("voice_design", "0.6B", include_hint=True)
+        assert validate_model_mode("custom_voice", "99B", allow_unknown_size=True) == {}
+
+        assert validate_int(0, "top_k", min_value=0) == 0
+        for bad_int in (True, False, 1.5, "42", None):
+            with pytest.raises(ValueError):
+                validate_int(bad_int, "seed")
+        with pytest.raises(ValueError):
+            validate_int(0, "max_new_tokens", min_value=1)
+
+        assert validate_number(1, "temperature", min_value=0) == pytest.approx(1.0)
+        for bad_num in (True, False, float("nan"), float("inf"), float("-inf"), "0.5", None):
+            with pytest.raises(ValueError):
+                validate_number(bad_num, "temperature", min_value=0)
+        with pytest.raises(ValueError):
+            validate_number(0.0, "top_p", exclusive_min=0, max_value=1)
+        with pytest.raises(ValueError):
+            validate_number(1.2, "top_p", exclusive_min=0, max_value=1)
+
 
 class TestImportGuards:
     def _run_subprocess_check(self, code: str, env: dict[str, str] | None = None) -> dict:

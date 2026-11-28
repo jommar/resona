@@ -10,9 +10,7 @@ from typing import Any, Optional
 from mcp.server import Server
 from mcp.types import CallToolResult, TextContent, Tool
 
-from resona.config import ResonaConfig
-from resona.engine import JobStore, ResonaEngine
-from resona.model_manager import ModelManager
+from resona.engine import JobStore, ResonaEngine, create_runtime
 
 logger = logging.getLogger("resona")
 
@@ -118,12 +116,7 @@ def create_mcp_server(
     job_store: Optional[JobStore] = None,
 ) -> Server:
     """Create a Resona MCP Server backed by the provided or default engine and job store."""
-    if engine is None:
-        cfg = ResonaConfig.from_env()
-        manager = ModelManager(config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
-    if job_store is None:
-        job_store = JobStore(engine, start_cleanup=True)
+    engine, job_store = create_runtime(engine=engine, job_store=job_store)
 
     server = Server("resona")
 

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_prompt_item
+
 
 def test_saved_voice_store_lifecycle_and_validation(tmp_path: Path):
     import torch
@@ -16,15 +18,7 @@ def test_saved_voice_store_lifecycle_and_validation(tmp_path: Path):
     voices_dir = tmp_path / "voices"
     store = VoiceStore(voices_dir)
 
-    ref_code = torch.arange(8, dtype=torch.long).reshape(1, 8)
-    ref_spk_embedding = torch.linspace(0.1, 1.6, 16, dtype=torch.float32).reshape(1, 16)
-    prompt_item = VoiceClonePromptItem(
-        ref_code=ref_code,
-        ref_spk_embedding=ref_spk_embedding,
-        x_vector_only_mode=False,
-        icl_mode=True,
-        ref_text="Hello",
-    )
+    prompt_item = make_prompt_item(ref_text="Hello")
 
     for invalid_name in ("../escape", "a/b", "", ".hidden", "bad name"):
         with pytest.raises(ValueError):
@@ -56,8 +50,8 @@ def test_saved_voice_store_lifecycle_and_validation(tmp_path: Path):
     assert isinstance(items, list)
     assert len(items) == 1
     assert isinstance(items[0], VoiceClonePromptItem)
-    assert torch.equal(items[0].ref_code, ref_code)
-    assert torch.allclose(items[0].ref_spk_embedding, ref_spk_embedding)
+    assert torch.equal(items[0].ref_code, prompt_item.ref_code)
+    assert torch.allclose(items[0].ref_spk_embedding, prompt_item.ref_spk_embedding)
     assert items[0].x_vector_only_mode is False
     assert items[0].icl_mode is True
     assert items[0].ref_text == "Hello"

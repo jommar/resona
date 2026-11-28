@@ -6,13 +6,18 @@ import io
 import sys
 import threading
 import time
-import types
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from conftest import FakeTTSModel
+from conftest import (
+    FakeTTSModel,
+    install_fake_qwen,
+    make_http_client,
+    make_padded_tone,
+    poll_until,
+)
 
 
 class TestModelManager:
@@ -23,10 +28,7 @@ class TestModelManager:
         from resona.model_manager import ModelManager
 
         fake_model = FakeTTSModel()
-        fake_qwen = types.SimpleNamespace(
-            Qwen3TTSModel=types.SimpleNamespace(from_pretrained=lambda *a, **kw: fake_model)
-        )
-        monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+        install_fake_qwen(monkeypatch, fake_model)
 
         cfg = ResonaConfig.from_env(
             device="cpu",
@@ -46,9 +48,7 @@ class TestModelManager:
             assert manager._model is fake_model
 
         # After leaving use_model, the idle monitor should unload once max_idle_seconds elapses.
-        deadline = time.monotonic() + 1.0
-        while manager.is_loaded and time.monotonic() < deadline:
-            time.sleep(0.02)
+        poll_until(lambda: not manager.is_loaded, timeout=1.0, interval=0.02, description="idle unload")
         assert manager.is_loaded is False
 
     def test_concurrent_mode_switch_waits_for_active_inference(self, monkeypatch, tmp_path: Path):
@@ -69,10 +69,7 @@ class TestModelManager:
                 second_load_started.set()
             return FakeTTSModel()
 
-        fake_qwen = types.SimpleNamespace(
-            Qwen3TTSModel=types.SimpleNamespace(from_pretrained=fake_from_pretrained)
-        )
-        monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+        install_fake_qwen(monkeypatch, fake_from_pretrained)
 
         cfg = ResonaConfig.from_env(
             device="cpu",
@@ -129,10 +126,7 @@ class TestModelManager:
             captured["kwargs"] = kwargs
             return FakeTTSModel()
 
-        fake_qwen = types.SimpleNamespace(
-            Qwen3TTSModel=types.SimpleNamespace(from_pretrained=fake_from_pretrained)
-        )
-        monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+        install_fake_qwen(monkeypatch, fake_from_pretrained)
 
         cfg = ResonaConfig.from_env(
             device="cpu",
@@ -150,9 +144,7 @@ class TestModelManager:
         from resona.model_manager import post_process_audio
 
         sr = 16000
-        silence = np.zeros(int(sr * 0.5), dtype=np.float32)
-        signal = np.full(int(sr * 0.2), 0.02, dtype=np.float32)
-        raw = np.concatenate([silence, signal, silence])
+        raw = make_padded_tone(sr, duration_s=0.2, amplitude=0.02, dc=True)
         raw_rms = float(np.sqrt(np.mean(raw ** 2)))
 
         untouched = post_process_audio(raw, sr, normalize=False, trim_silence=False)
@@ -170,17 +162,10 @@ class TestModelManager:
     def test_serializes_same_mode_inference_without_blocking_status(
         self, monkeypatch, tmp_path: Path
     ):
-        from starlette.testclient import TestClient
-
         from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
-        from resona.http_api import create_http_app
         from resona.model_manager import ModelManager
 
-        fake_qwen = types.SimpleNamespace(
-            Qwen3TTSModel=types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTTSModel())
-        )
-        monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+        install_fake_qwen(monkeypatch, FakeTTSModel())
 
         cfg = ResonaConfig.from_env(
             device="cpu",
@@ -189,10 +174,7 @@ class TestModelManager:
             warmup=False,
         )
         manager = ModelManager(config=cfg, enable_idle_unload=False)
-        engine = ResonaEngine(manager, config=cfg)
-        store = JobStore(engine, start_cleanup=False)
-        app = create_http_app(engine=engine, job_store=store)
-        client = TestClient(app)
+        client, _, _ = make_http_client(tmp_path, manager=manager)
 
         state_lock = threading.Lock()
         active = 0
@@ -264,10 +246,7 @@ class TestModelManager:
         from resona.config import ResonaConfig
         from resona.model_manager import ModelManager
 
-        fake_qwen = types.SimpleNamespace(
-            Qwen3TTSModel=types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTTSModel())
-        )
-        monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+        install_fake_qwen(monkeypatch, FakeTTSModel())
 
         cfg = ResonaConfig.from_env(
             device="cpu",

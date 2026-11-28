@@ -2,17 +2,115 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import socket
+import struct
+import sys
 import threading
 import time
+import types
 import wave
-import struct
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import numpy as np
 import pytest
+
+_T = TypeVar("_T")
+
+
+def make_sine_tone(
+    sample_rate: int = 24000,
+    duration_s: float = 0.1,
+    freq_hz: float = 440.0,
+    amplitude: float = 0.25,
+) -> np.ndarray:
+    t = np.linspace(0.0, duration_s, int(sample_rate * duration_s), dtype=np.float32)
+    return (amplitude * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
+
+
+def make_padded_tone(
+    sample_rate: int = 24000,
+    *,
+    pad_s: float = 0.5,
+    duration_s: float = 0.1,
+    amplitude: float = 0.25,
+    dc: bool = False,
+) -> np.ndarray:
+    silence = np.zeros(int(sample_rate * pad_s), dtype=np.float32)
+    if dc:
+        signal = np.full(int(sample_rate * duration_s), amplitude, dtype=np.float32)
+    else:
+        signal = make_sine_tone(
+            sample_rate=sample_rate,
+            duration_s=duration_s,
+            amplitude=amplitude,
+        )
+    return np.concatenate([silence, signal, silence])
+
+
+def make_prompt_item(
+    *,
+    ref_text: str | None = None,
+    x_vector_only_mode: bool = False,
+):
+    import torch
+    from qwen_tts.inference.qwen3_tts_model import VoiceClonePromptItem
+
+    ref_code = None if x_vector_only_mode else torch.arange(8, dtype=torch.long).reshape(1, 8)
+    ref_spk = torch.linspace(0.1, 1.6, 16, dtype=torch.float32).reshape(1, 16)
+    return VoiceClonePromptItem(
+        ref_code=ref_code,
+        ref_spk_embedding=ref_spk,
+        x_vector_only_mode=x_vector_only_mode,
+        icl_mode=not x_vector_only_mode,
+        ref_text=ref_text,
+    )
+
+
+@dataclass
+class _FakeVoiceClonePromptItem:
+    ref_code: Any = None
+    ref_spk_embedding: Any = None
+    x_vector_only_mode: bool = False
+    icl_mode: bool = True
+    ref_text: str | None = None
+
+
+def install_fake_qwen(
+    monkeypatch: pytest.MonkeyPatch,
+    model_or_factory: Any,
+    *,
+    set_env: bool = False,
+) -> None:
+    """Register opt-in qwen_tts stub modules into sys.modules via monkeypatch."""
+    from_pretrained = (
+        model_or_factory
+        if callable(model_or_factory)
+        else (lambda *args, **kwargs: model_or_factory)
+    )
+
+    fake_qwen = types.ModuleType("qwen_tts")
+    fake_qwen.__path__ = []
+    fake_qwen.Qwen3TTSModel = types.SimpleNamespace(from_pretrained=from_pretrained)
+
+    fake_inference = types.ModuleType("qwen_tts.inference")
+    fake_inference.__path__ = []
+
+    fake_model_mod = types.ModuleType("qwen_tts.inference.qwen3_tts_model")
+    fake_model_mod.VoiceClonePromptItem = _FakeVoiceClonePromptItem
+
+    fake_qwen.inference = fake_inference
+    fake_inference.qwen3_tts_model = fake_model_mod
+
+    monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen)
+    monkeypatch.setitem(sys.modules, "qwen_tts.inference", fake_inference)
+    monkeypatch.setitem(sys.modules, "qwen_tts.inference.qwen3_tts_model", fake_model_mod)
+    if set_env:
+        monkeypatch.setenv("RESONA_DEVICE", "cpu")
+        monkeypatch.setenv("RESONA_WARMUP", "0")
 
 
 class FakeTTSModel:
@@ -25,8 +123,7 @@ class FakeTTSModel:
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def _make_wavs(self, count: int) -> list[np.ndarray]:
-        t = np.linspace(0.0, 0.1, int(self.sample_rate * 0.1), dtype=np.float32)
-        tone = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+        tone = make_sine_tone(sample_rate=self.sample_rate)
         return [tone.copy() for _ in range(count)]
 
     def _run(self, method: str, kwargs: dict[str, Any]):
@@ -47,24 +144,15 @@ class FakeTTSModel:
         return self._run("generate_voice_clone", kwargs)
 
     def create_voice_clone_prompt(self, **kwargs):
-        import torch
-        from qwen_tts.inference.qwen3_tts_model import VoiceClonePromptItem
-
         self.calls.append(("create_voice_clone_prompt", dict(kwargs)))
         if self.delay_s > 0:
             time.sleep(self.delay_s)
         if self.fail_with is not None:
             raise self.fail_with
-        x_vec_only = bool(kwargs.get("x_vector_only_mode", False))
-        ref_code = None if x_vec_only else torch.arange(8, dtype=torch.long).reshape(1, 8)
-        ref_spk = torch.linspace(0.1, 1.6, 16, dtype=torch.float32).reshape(1, 16)
         return [
-            VoiceClonePromptItem(
-                ref_code=ref_code,
-                ref_spk_embedding=ref_spk,
-                x_vector_only_mode=x_vec_only,
-                icl_mode=not x_vec_only,
+            make_prompt_item(
                 ref_text=kwargs.get("ref_text"),
+                x_vector_only_mode=bool(kwargs.get("x_vector_only_mode", False)),
             )
         ]
 
@@ -193,11 +281,120 @@ def run_asgi_server(asgi_app):
         thread.join(timeout=5.0)
 
 
+def make_engine_and_store(
+    tmp_path: Path,
+    *,
+    model: FakeTTSModel | None = None,
+    manager: Any = None,
+    voices_dir: Path | None = None,
+    output_dir: Path | None = None,
+    ttl_seconds: float = 1800.0,
+    start_cleanup: bool = False,
+):
+    from resona.config import ResonaConfig
+    from resona.engine import JobStore, ResonaEngine
+
+    out_dir = output_dir if output_dir is not None else tmp_path / "out"
+    manager_cfg = getattr(manager, "config", None) if manager is not None else None
+    cfg = manager_cfg or ResonaConfig.from_env(
+        device="cpu",
+        output_dir=out_dir,
+        voices_dir=voices_dir,
+        warmup=False,
+    )
+    if manager is None:
+        active_model = model if model is not None else FakeTTSModel()
+        active_manager = FakeModelManager(output_dir=out_dir, model=active_model, config=cfg)
+    else:
+        active_manager = manager
+        active_model = model if model is not None else getattr(manager, "_model", None)
+    engine = ResonaEngine(active_manager, config=cfg)
+    store = JobStore(engine, ttl_seconds=ttl_seconds, start_cleanup=start_cleanup)
+    return engine, store, active_model
+
+
+def make_http_client(
+    tmp_path: Path,
+    *,
+    model: FakeTTSModel | None = None,
+    manager: Any = None,
+    voices_dir: Path | None = None,
+    output_dir: Path | None = None,
+    ttl_seconds: float = 1800.0,
+):
+    from starlette.testclient import TestClient
+
+    from resona.http_api import create_http_app
+
+    engine, store, _ = make_engine_and_store(
+        tmp_path,
+        model=model,
+        manager=manager,
+        voices_dir=voices_dir,
+        output_dir=output_dir,
+        ttl_seconds=ttl_seconds,
+    )
+    client = TestClient(create_http_app(engine=engine, job_store=store))
+    return client, engine, store
+
+
+def extract_voice_names(payload: Any) -> set[str]:
+    if isinstance(payload, dict):
+        if "voices" in payload and isinstance(payload["voices"], (list, dict)):
+            return extract_voice_names(payload["voices"])
+        return set(payload.keys())
+    if isinstance(payload, list):
+        names: set[str] = set()
+        for item in payload:
+            if isinstance(item, dict) and "name" in item:
+                names.add(str(item["name"]))
+            elif isinstance(item, str):
+                names.add(item)
+        return names
+    return set()
+
+
+def poll_until(
+    check_fn: Callable[[], _T | None | bool],
+    *,
+    timeout: float = 5.0,
+    interval: float = 0.02,
+    description: str = "condition",
+) -> _T:
+    deadline = time.monotonic() + timeout
+    while True:
+        result = check_fn()
+        if result:
+            return result  # type: ignore[return-value]
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Timed out after {timeout:.2f}s waiting for {description}")
+        time.sleep(interval)
+
+
+async def async_poll_until(
+    check_fn: Callable[[], Any],
+    *,
+    timeout: float = 5.0,
+    interval: float = 0.02,
+    description: str = "condition",
+) -> Any:
+    deadline = time.monotonic() + timeout
+    while True:
+        result = await check_fn()
+        if result:
+            return result
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Timed out after {timeout:.2f}s waiting for {description}")
+        await asyncio.sleep(interval)
+
+
 @pytest.fixture
 def fake_model() -> FakeTTSModel:
     return FakeTTSModel()
 
 
 @pytest.fixture
-def fake_manager(tmp_path: Path, fake_model: FakeTTSModel) -> FakeModelManager:
-    return FakeModelManager(output_dir=tmp_path / "out", model=fake_model)
+def voices_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    path = tmp_path / "voices"
+    monkeypatch.setenv("RESONA_VOICES_DIR", str(path))
+    return path

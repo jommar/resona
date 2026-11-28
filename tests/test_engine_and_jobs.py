@@ -12,7 +12,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from conftest import FakeModelManager, FakeTTSModel, write_test_wav
+from conftest import (
+    FakeTTSModel,
+    extract_voice_names,
+    make_engine_and_store,
+    make_padded_tone,
+    poll_until,
+    write_test_wav,
+)
 
 
 def _assert_valid_wav(path: Path) -> None:
@@ -28,23 +35,21 @@ def _extract_files(result) -> list[str]:
     return list(result)
 
 
-def _voice_names(voices) -> set[str]:
-    if isinstance(voices, dict):
-        return set(voices.keys())
-    return {v["name"] if isinstance(v, dict) else str(v) for v in voices}
+def _poll_job_status(store, files: list[str], wanted: str, *, interval: float = 0.02):
+    def _check():
+        status = store.check_job(files)
+        return status if status[files[0]]["status"] == wanted else None
+
+    return poll_until(_check, interval=interval, description=f"job status {wanted!r}")
 
 
 class TestResonaEngine:
     def test_synthesize_custom_voice_profile_override_and_exact_out_path(
         self, tmp_path: Path, fake_model: FakeTTSModel
     ):
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
         from resona.profiles import PROFILES
 
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model)
 
         target = tmp_path / "exact" / "hello.wav"
         result = engine.synthesize(
@@ -70,13 +75,8 @@ class TestResonaEngine:
     def test_synthesize_voice_design_batch_writes_timestamped_wavs(
         self, tmp_path: Path, fake_model: FakeTTSModel
     ):
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
         out_dir = tmp_path / "batch_out"
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=out_dir, warmup=False)
-        manager = FakeModelManager(output_dir=out_dir, model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model, output_dir=out_dir)
 
         result = engine.synthesize(
             "voice_design",
@@ -96,14 +96,9 @@ class TestResonaEngine:
             _assert_valid_wav(path)
 
     def test_synthesize_voice_clone_writes_wav(self, tmp_path: Path, fake_model: FakeTTSModel):
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
         ref_wav = write_test_wav(tmp_path / "ref.wav")
         target = tmp_path / "cloned.wav"
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model)
 
         result = engine.synthesize(
             "voice_clone",
@@ -121,12 +116,7 @@ class TestResonaEngine:
         assert fake_model.calls[0][0] == "generate_voice_clone"
 
     def test_out_path_rejected_for_multiple_utterances(self, tmp_path: Path, fake_model: FakeTTSModel):
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model)
 
         with pytest.raises(ValueError):
             engine.resolve_output_paths(
@@ -148,12 +138,7 @@ class TestResonaEngine:
             )
 
     def test_validate_generation_args_rejects_invalid_inputs(self, tmp_path: Path, fake_model: FakeTTSModel):
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model)
 
         with pytest.raises(ValueError):
             engine.validate_generation_args("invalid_mode", {"text": ["hi"], "language": ["English"]})
@@ -179,22 +164,14 @@ class TestResonaEngine:
     def test_saved_voice_clone_and_validation(self, tmp_path: Path, fake_model: FakeTTSModel):
         from qwen_tts.inference.qwen3_tts_model import VoiceClonePromptItem
 
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
         ref_wav = write_test_wav(tmp_path / "ref.wav")
         out_wav = tmp_path / "out_alice.wav"
-        cfg = ResonaConfig.from_env(
-            device="cpu",
-            output_dir=tmp_path / "out",
-            voices_dir=tmp_path / "voices",
-            warmup=False,
+        engine, _, _ = make_engine_and_store(
+            tmp_path, model=fake_model, voices_dir=tmp_path / "voices"
         )
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
 
         engine.save_voice(name="alice", ref_audio=str(ref_wav), ref_text="Reference")
-        assert "alice" in _voice_names(engine.list_voices())
+        assert "alice" in extract_voice_names(engine.list_voices())
 
         result = engine.synthesize(
             "voice_clone",
@@ -231,27 +208,17 @@ class TestResonaEngine:
             engine.save_voice(name="../bad", ref_audio=str(ref_wav), ref_text="Reference")
 
         engine.delete_voice("alice")
-        assert "alice" not in _voice_names(engine.list_voices())
+        assert "alice" not in extract_voice_names(engine.list_voices())
 
     def test_design_then_clone_saves_and_reuses_voice(
         self, tmp_path: Path, fake_model: FakeTTSModel
     ):
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
         voices_dir = tmp_path / "voices"
         out_wav = tmp_path / "sage_out.wav"
-        cfg = ResonaConfig.from_env(
-            device="cpu",
-            output_dir=tmp_path / "out",
-            voices_dir=voices_dir,
-            warmup=False,
-        )
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model, voices_dir=voices_dir)
 
         engine.save_voice(name="sage", instruct="Calm elder narrator", language="English")
-        assert manager.used_modes == ["voice_design", "voice_clone"]
+        assert engine.manager.used_modes == ["voice_design", "voice_clone"]
 
         voice_dir = voices_dir / "sage"
         assert (voice_dir / "prompt.safetensors").exists()
@@ -274,14 +241,9 @@ class TestResonaEngine:
         _assert_valid_wav(out_wav)
 
     def test_voice_clone_x_vector_only_mode(self, tmp_path: Path, fake_model: FakeTTSModel):
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
         ref_wav = write_test_wav(tmp_path / "ref.wav")
         out_wav = tmp_path / "xvec.wav"
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model)
 
         result = engine.synthesize(
             "voice_clone",
@@ -314,9 +276,6 @@ class TestResonaEngine:
     def test_generation_controls_sampling_greedy_and_seed(self, tmp_path: Path):
         import torch
 
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
         class SeedRecordingFakeModel(FakeTTSModel):
             def __init__(self):
                 super().__init__()
@@ -327,9 +286,7 @@ class TestResonaEngine:
                 return super()._run(method, kwargs)
 
         model = SeedRecordingFakeModel()
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=model)
 
         sampling_args = {
             "text": ["Seeded run"],
@@ -384,22 +341,15 @@ class TestResonaEngine:
     def test_chunk_and_concatenate_engine_and_job_store(self, tmp_path: Path):
         import soundfile as sf
 
-        from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
         from resona.model_manager import post_process_audio
 
         class PaddedFakeModel(FakeTTSModel):
             def _make_wavs(self, count: int) -> list[np.ndarray]:
-                silence = np.zeros(int(self.sample_rate * 0.5), dtype=np.float32)
-                t = np.linspace(0.0, 0.1, int(self.sample_rate * 0.1), dtype=np.float32)
-                tone = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
-                padded = np.concatenate([silence, tone, silence])
+                padded = make_padded_tone(sample_rate=self.sample_rate)
                 return [padded.copy() for _ in range(count)]
 
         model = PaddedFakeModel()
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, store, _ = make_engine_and_store(tmp_path, model=model)
 
         long_text = (
             "First sentence is clearly long enough to force a split on boundary. "
@@ -441,7 +391,6 @@ class TestResonaEngine:
         rms = float(np.sqrt(np.mean(audio**2)))
         assert abs(rms - 0.1) < 0.015
 
-        store = JobStore(engine, start_cleanup=False)
         job_wav = tmp_path / "chunked_job.wav"
         submitted = store.submit_generation(
             "custom_voice",
@@ -458,13 +407,7 @@ class TestResonaEngine:
         job_files = _extract_files(submitted)
         assert job_files == [str(job_wav.resolve())]
 
-        deadline = time.monotonic() + 5.0
-        status = {}
-        while time.monotonic() < deadline:
-            status = store.check_job(job_files)
-            if status[job_files[0]]["status"] == "done":
-                break
-            time.sleep(0.01)
+        status = _poll_job_status(store, job_files, "done", interval=0.01)
         assert status[job_files[0]]["status"] == "done"
         _assert_valid_wav(job_wav)
 
@@ -473,12 +416,7 @@ class TestResonaEngine:
     ):
         import soundfile as sf
 
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
-
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model)
 
         flac_result = engine.synthesize(
             "custom_voice",
@@ -507,8 +445,9 @@ class TestResonaEngine:
         assert ogg_result["format"] == "ogg"
         assert ogg_path.exists() and ogg_path.stat().st_size > 0
 
-        fresh_manager = FakeModelManager(output_dir=tmp_path / "out2", model=fake_model, config=cfg)
-        fresh_engine = ResonaEngine(fresh_manager, config=cfg)
+        fresh_engine, _, _ = make_engine_and_store(
+            tmp_path, model=fake_model, output_dir=tmp_path / "out2"
+        )
         with pytest.raises(ValueError):
             fresh_engine.synthesize(
                 "custom_voice",
@@ -520,7 +459,7 @@ class TestResonaEngine:
                     "out_path": str(tmp_path / "clip.wav"),
                 },
             )
-        assert fresh_manager.used_modes == []
+        assert fresh_engine.manager.used_modes == []
 
         monkeypatch.setattr(shutil, "which", lambda _cmd: None)
         monkeypatch.setattr(sf, "available_formats", lambda: {"WAV": "WAV (Microsoft)"})
@@ -541,7 +480,7 @@ class TestResonaEngine:
                     "format": "opus",
                 },
             )
-        assert fresh_manager.used_modes == []
+        assert fresh_engine.manager.used_modes == []
 
     def test_engine_embeds_audio_metadata_on_synthesize(
         self, tmp_path: Path, fake_model: FakeTTSModel
@@ -550,13 +489,9 @@ class TestResonaEngine:
 
         import resona
         from resona.audio import inspect_audio_file, read_audio_metadata
-        from resona.config import ResonaConfig
-        from resona.engine import ResonaEngine
 
         out_dir = tmp_path / "meta_out"
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=out_dir, warmup=False)
-        manager = FakeModelManager(output_dir=out_dir, model=fake_model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
+        engine, _, _ = make_engine_and_store(tmp_path, model=fake_model, output_dir=out_dir)
 
         target_flac = out_dir / "narrated.flac"
         engine.synthesize(
@@ -579,7 +514,7 @@ class TestResonaEngine:
         assert meta["schema_version"] == 1
         assert meta["resona_version"] == resona.__version__
         assert meta["mode"] == "custom_voice"
-        assert meta["model_size"] == cfg.model_size
+        assert meta["model_size"] == engine.config.model_size
         assert meta["text"] == "Once upon a time."
         assert meta["profile"] == "narrator"
         assert meta["seed"] == 7
@@ -617,14 +552,8 @@ class TestJobStore:
     def test_batch_jobs_independent_dicts_no_created_leak_and_cleanup_on_read(
         self, tmp_path: Path
     ):
-        from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
-
         model = FakeTTSModel(delay_s=0.05)
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=model, config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
-        store = JobStore(engine, start_cleanup=False)
+        _, store, _ = make_engine_and_store(tmp_path, model=model)
 
         submitted = store.submit_generation(
             "custom_voice",
@@ -637,15 +566,13 @@ class TestJobStore:
         files = _extract_files(submitted)
         assert len(files) == 2
 
-        deadline = time.monotonic() + 5.0
-        statuses = {}
-        while time.monotonic() < deadline:
-            statuses = store.check_job(files)
-            for status in statuses.values():
+        def _poll_batch():
+            s = store.check_job(files)
+            for status in s.values():
                 assert "_created" not in status
-            if all(s["status"] == "done" for s in statuses.values()):
-                break
-            time.sleep(0.02)
+            return s if all(v["status"] == "done" for v in s.values()) else None
+
+        statuses = poll_until(_poll_batch, description="batch jobs done")
 
         assert all(statuses[p]["status"] == "done" for p in files)
         # Status dicts for distinct paths must be independent objects.
@@ -655,22 +582,22 @@ class TestJobStore:
 
         # Error jobs remain readable across repeated checks until TTL expires.
         failing_model = FakeTTSModel(fail_with=RuntimeError("boom"))
-        failing_manager = FakeModelManager(output_dir=tmp_path / "err_out", model=failing_model, config=cfg)
-        failing_store = JobStore(ResonaEngine(failing_manager, config=cfg), start_cleanup=False)
+        _, failing_store, _ = make_engine_and_store(
+            tmp_path, model=failing_model, output_dir=tmp_path / "err_out"
+        )
         err_files = _extract_files(
             failing_store.submit_generation(
                 "custom_voice",
                 {"text": ["Fail"], "language": ["English"], "speaker": ["Ryan"]},
             )
         )
-        deadline = time.monotonic() + 5.0
-        err_status = {}
-        while time.monotonic() < deadline:
-            err_status = failing_store.check_job(err_files)
-            assert "_created" not in err_status[err_files[0]]
-            if err_status[err_files[0]]["status"] == "error":
-                break
-            time.sleep(0.02)
+
+        def _poll_err():
+            s = failing_store.check_job(err_files)
+            assert "_created" not in s[err_files[0]]
+            return s if s[err_files[0]]["status"] == "error" else None
+
+        err_status = poll_until(_poll_err, description="failing job error")
         assert err_status[err_files[0]]["status"] == "error"
 
         second_read = failing_store.check_job(err_files)
@@ -679,23 +606,13 @@ class TestJobStore:
         assert "_created" not in second_read[err_files[0]]
 
     def test_submit_preload_validates_mode_upfront(self, tmp_path: Path, fake_model: FakeTTSModel):
-        from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
-
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=fake_model, config=cfg)
-        store = JobStore(ResonaEngine(manager, config=cfg), start_cleanup=False)
+        _, store, _ = make_engine_and_store(tmp_path, model=fake_model)
 
         with pytest.raises(ValueError):
             store.submit_preload("invalid_mode")
 
     def test_check_job_retains_terminal_entries_until_ttl(self, tmp_path: Path):
-        from resona.config import ResonaConfig
-        from resona.engine import JobStore, ResonaEngine
-
-        cfg = ResonaConfig.from_env(device="cpu", output_dir=tmp_path / "out", warmup=False)
-        manager = FakeModelManager(output_dir=tmp_path / "out", model=FakeTTSModel(), config=cfg)
-        store = JobStore(ResonaEngine(manager, config=cfg), ttl_seconds=0.15, start_cleanup=False)
+        _, store, _ = make_engine_and_store(tmp_path, ttl_seconds=0.15)
 
         submitted = store.submit_generation(
             "custom_voice",
@@ -703,13 +620,7 @@ class TestJobStore:
         )
         files = _extract_files(submitted)
 
-        deadline = time.monotonic() + 5.0
-        first_done = {}
-        while time.monotonic() < deadline:
-            first_done = store.check_job(files)
-            if first_done[files[0]]["status"] == "done":
-                break
-            time.sleep(0.005)
+        first_done = _poll_job_status(store, files, "done", interval=0.005)
 
         second_done = store.check_job(files)
         for poll in (first_done[files[0]], second_done[files[0]]):
@@ -721,11 +632,11 @@ class TestJobStore:
             assert not any(k.startswith("_") for k in poll)
 
         failing_model = FakeTTSModel(fail_with=RuntimeError("boom"))
-        failing_manager = FakeModelManager(
-            output_dir=tmp_path / "err_out", model=failing_model, config=cfg
-        )
-        failing_store = JobStore(
-            ResonaEngine(failing_manager, config=cfg), ttl_seconds=0.15, start_cleanup=False
+        _, failing_store, _ = make_engine_and_store(
+            tmp_path,
+            model=failing_model,
+            output_dir=tmp_path / "err_out",
+            ttl_seconds=0.15,
         )
         err_files = _extract_files(
             failing_store.submit_generation(
@@ -734,13 +645,7 @@ class TestJobStore:
             )
         )
 
-        deadline = time.monotonic() + 5.0
-        first_err = {}
-        while time.monotonic() < deadline:
-            first_err = failing_store.check_job(err_files)
-            if first_err[err_files[0]]["status"] == "error":
-                break
-            time.sleep(0.005)
+        first_err = _poll_job_status(failing_store, err_files, "error", interval=0.005)
 
         second_err = failing_store.check_job(err_files)
         for poll in (first_err[err_files[0]], second_err[err_files[0]]):

@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from resona.config import default_voices_dir
+
 VOICE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 VALID_SOURCE_MODES = ("voice_clone", "voice_design")
 
@@ -28,7 +30,7 @@ class VoiceStore:
 
     def __init__(self, voices_dir: Path | str | None = None) -> None:
         if voices_dir is None:
-            self.voices_dir = Path.home() / ".config" / "resona" / "voices"
+            self.voices_dir = default_voices_dir()
         else:
             self.voices_dir = Path(voices_dir).expanduser()
 

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import mimetypes
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from mcp.server import Server
 from mcp.server.sse import SseServerTransport
@@ -18,9 +19,7 @@ from starlette.routing import Mount, Route
 
 from resona import __version__
 from resona.audio import AUDIO_CONTENT_TYPES
-from resona.config import ResonaConfig
-from resona.engine import JobStore, ResonaEngine
-from resona.model_manager import ModelManager
+from resona.engine import JobStore, ResonaEngine, create_runtime
 from resona.server import create_mcp_server
 from resona.voices import VOICE_NAME_RE
 
@@ -177,18 +176,28 @@ def _resolve_speech_request(
     return mode, gen_args, response_format
 
 
+def _json_endpoint(
+    handler: Callable[[Request], Awaitable[Response]],
+) -> Callable[[Request], Awaitable[Response]]:
+    @functools.wraps(handler)
+    async def wrapped(request: Request) -> Response:
+        try:
+            return await handler(request)
+        except _UnsupportedMediaTypeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=415)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    return wrapped
+
+
 def create_http_app(
     engine: Optional[ResonaEngine] = None,
     job_store: Optional[JobStore] = None,
     mcp_server: Optional[Server] = None,
 ) -> Starlette:
     """Create the Starlette app serving MCP SSE plus additive /health and /api/* routes."""
-    if engine is None:
-        cfg = ResonaConfig.from_env()
-        manager = ModelManager(config=cfg)
-        engine = ResonaEngine(manager, config=cfg)
-    if job_store is None:
-        job_store = JobStore(engine, start_cleanup=True)
+    engine, job_store = create_runtime(engine=engine, job_store=job_store, start_cleanup=True)
     if mcp_server is None:
         mcp_server = create_mcp_server(engine=engine, job_store=job_store)
 
@@ -220,41 +229,29 @@ def create_http_app(
         language = request.query_params.get("language")
         return JSONResponse(engine.get_profiles(tag=tag, language=language))
 
+    @_json_endpoint
     async def handle_preload(request: Request):
-        try:
-            body = await _read_json_object(request, allow_empty=True)
-            result = job_store.submit_preload(body.get("mode", "custom_voice"))
-            return JSONResponse(result)
-        except _UnsupportedMediaTypeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=415)
-        except (ValueError, OSError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        body = await _read_json_object(request, allow_empty=True)
+        result = job_store.submit_preload(body.get("mode", "custom_voice"))
+        return JSONResponse(result)
 
+    @_json_endpoint
     async def handle_generate(request: Request):
         mode = request.path_params["mode"]
-        try:
-            body = await _read_json_object(request)
-            _validate_output_paths_within_root(body, engine.manager.output_dir)
-            result = job_store.submit_generation(mode, body)
-            return JSONResponse(result)
-        except _UnsupportedMediaTypeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=415)
-        except (ValueError, OSError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        body = await _read_json_object(request)
+        _validate_output_paths_within_root(body, engine.manager.output_dir)
+        result = job_store.submit_generation(mode, body)
+        return JSONResponse(result)
 
+    @_json_endpoint
     async def handle_check_jobs(request: Request):
-        try:
-            body = await _read_json_object(request)
-            paths = body.get("paths")
-            result = job_store.check_job(
-                paths,
-                allowed_fallback_dir=engine.manager.output_dir,
-            )
-            return JSONResponse(result)
-        except _UnsupportedMediaTypeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=415)
-        except (ValueError, OSError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        body = await _read_json_object(request)
+        paths = body.get("paths")
+        result = job_store.check_job(
+            paths,
+            allowed_fallback_dir=engine.manager.output_dir,
+        )
+        return JSONResponse(result)
 
     async def handle_unload(_request: Request):
         result = engine.unload()
@@ -264,28 +261,24 @@ def create_http_app(
     async def handle_list_voices(_request: Request):
         return JSONResponse(engine.list_voices())
 
+    @_json_endpoint
     async def handle_save_voice(request: Request):
-        try:
-            body = await _read_json_object(request)
-            result = await asyncio.to_thread(
-                engine.save_voice,
-                body.get("name"),
-                ref_audio=body.get("ref_audio"),
-                ref_text=body.get("ref_text"),
-                x_vector_only_mode=(
-                    False
-                    if body.get("x_vector_only_mode") is None
-                    else body.get("x_vector_only_mode")
-                ),
-                instruct=body.get("instruct"),
-                sample_text=body.get("sample_text"),
-                language="English" if body.get("language") is None else body.get("language"),
-            )
-            return JSONResponse(result, status_code=201)
-        except _UnsupportedMediaTypeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=415)
-        except (ValueError, OSError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        body = await _read_json_object(request)
+        result = await asyncio.to_thread(
+            engine.save_voice,
+            body.get("name"),
+            ref_audio=body.get("ref_audio"),
+            ref_text=body.get("ref_text"),
+            x_vector_only_mode=(
+                False
+                if body.get("x_vector_only_mode") is None
+                else body.get("x_vector_only_mode")
+            ),
+            instruct=body.get("instruct"),
+            sample_text=body.get("sample_text"),
+            language="English" if body.get("language") is None else body.get("language"),
+        )
+        return JSONResponse(result, status_code=201)
 
     async def handle_delete_voice(request: Request):
         name = request.path_params["name"]
@@ -316,29 +309,25 @@ def create_http_app(
         )
         return FileResponse(resolved, media_type=media_type)
 
+    @_json_endpoint
     async def handle_openai_speech(request: Request):
-        try:
-            body = await _read_json_object(request)
-            mode, gen_args, response_format = _resolve_speech_request(engine, body)
-            result = await asyncio.to_thread(
-                engine.synthesize_in_memory,
-                mode,
-                gen_args,
-                response_format=response_format,
-            )
-            return Response(
-                content=result["audio"],
-                media_type=result["content_type"],
-                headers={
-                    "X-Resona-Sample-Rate": str(result["sample_rate"]),
-                    "X-Resona-Duration-Seconds": str(result["duration_seconds"]),
-                    "X-Resona-Format": str(result["format"]),
-                },
-            )
-        except _UnsupportedMediaTypeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=415)
-        except (ValueError, OSError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        body = await _read_json_object(request)
+        mode, gen_args, response_format = _resolve_speech_request(engine, body)
+        result = await asyncio.to_thread(
+            engine.synthesize_in_memory,
+            mode,
+            gen_args,
+            response_format=response_format,
+        )
+        return Response(
+            content=result["audio"],
+            media_type=result["content_type"],
+            headers={
+                "X-Resona-Sample-Rate": str(result["sample_rate"]),
+                "X-Resona-Duration-Seconds": str(result["duration_seconds"]),
+                "X-Resona-Format": str(result["format"]),
+            },
+        )
 
     return Starlette(
         routes=[

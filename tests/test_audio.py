@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from conftest import make_sine_tone
+
 
 def test_chunk_and_concatenate_audio_helpers():
     from resona.audio import chunk_text, concatenate_audio
@@ -51,8 +53,7 @@ def test_output_format_validation_and_encoding(tmp_path: Path, monkeypatch):
         validate_output_format("aac")
 
     sr = 24000
-    t = np.linspace(0.0, 0.1, int(sr * 0.1), dtype=np.float32)
-    wav = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav = make_sine_tone(sample_rate=sr)
 
     for fmt in ("wav", "flac", "ogg", "mp3", "opus"):
         out_file = tmp_path / f"sample.{fmt}"
@@ -91,8 +92,7 @@ def test_audio_metadata_roundtrip_large_wav_and_non_resona(tmp_path: Path):
     )
 
     sr = 24000
-    t = np.linspace(0.0, 0.1, int(sr * 0.1), dtype=np.float32)
-    wav = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav = make_sine_tone(sample_rate=sr)
 
     sample_text = "Hello world; it's a metadata test!"
     meta = build_recreation_metadata(
