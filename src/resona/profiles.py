@@ -235,14 +235,14 @@ PROFILES = {
     },
     "sichuan_local": {
         "speaker": "Eric",
-        "language": "Chinese (Sichuan Dialect)",
+        "language": "Chinese",
         "instruct": "Lively Sichuan dialect. Natural regional flow. Casual and friendly local character.",
         "description": "Sichuan dialect and regional content",
         "tags": ["male", "adult", "lively", "casual", "regional"],
     },
     "beijing_local": {
         "speaker": "Dylan",
-        "language": "Chinese (Beijing Dialect)",
+        "language": "Chinese",
         "instruct": "Casual Beijing dialect. Natural, everyday conversational tone with authentic local character.",
         "description": "Beijing dialect and casual conversation",
         "tags": ["male", "young", "casual", "authentic", "regional"],
