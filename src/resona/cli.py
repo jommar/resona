@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
@@ -27,6 +28,20 @@ app = typer.Typer(
 _AUDIO_PLAYERS = ("pw-play", "paplay", "aplay", "ffplay", "afplay")
 
 
+class ModelSize(str, Enum):
+    """Supported Qwen3-TTS model sizes."""
+
+    SMALL = "0.6B"
+    LARGE = "1.7B"
+
+
+class _SoxWarningFilter(logging.Filter):
+    """Suppress noisy upstream `sox` missing-binary warnings in non-verbose CLI runs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.ERROR
+
+
 def _configure_cli_logging(verbose: bool) -> None:
     level = logging.INFO if verbose else logging.WARNING
     logging.basicConfig(
@@ -35,6 +50,10 @@ def _configure_cli_logging(verbose: bool) -> None:
         stream=sys.stderr,
         force=True,
     )
+    sox_logger = logging.getLogger("sox")
+    sox_logger.filters[:] = [f for f in sox_logger.filters if not isinstance(f, _SoxWarningFilter)]
+    if not verbose:
+        sox_logger.addFilter(_SoxWarningFilter())
 
 
 def _err(message: str) -> None:
@@ -204,7 +223,7 @@ def _run_generation(
     async_mode: bool,
     poll_interval: float,
     device: Optional[str],
-    model_size: Optional[str],
+    model_size: Optional[ModelSize | str],
     output_dir: Optional[Path],
     no_normalize: bool,
     no_trim: bool,
@@ -221,7 +240,9 @@ def _run_generation(
         if device is not None:
             overrides["device"] = device
         if model_size is not None:
-            overrides["model_size"] = model_size
+            overrides["model_size"] = (
+                model_size.value if isinstance(model_size, ModelSize) else model_size
+            )
         if output_dir is not None:
             overrides["output_dir"] = output_dir
         if no_normalize:
@@ -520,7 +541,7 @@ def speak(
     async_mode: bool = typer.Option(False, "--async", help="Return immediately after submitting to --server."),
     poll_interval: float = typer.Option(0.25, "--poll-interval", help="Polling interval in seconds for --server."),
     device: Optional[str] = typer.Option(None, "--device", help="Torch device override (e.g. cuda:0, cpu)."),
-    model_size: Optional[str] = typer.Option(None, "--model-size", help="Model size override (0.6B or 1.7B)."),
+    model_size: Optional[ModelSize] = typer.Option(None, "--model-size", help="Model size override."),
     no_normalize: bool = typer.Option(False, "--no-normalize", help="Disable RMS audio normalization."),
     no_trim: bool = typer.Option(False, "--no-trim", help="Disable leading/trailing silence trimming."),
     play: bool = typer.Option(False, "--play", help="Play generated WAV file(s) after synthesis."),
@@ -570,7 +591,7 @@ def design(
     async_mode: bool = typer.Option(False, "--async", help="Return immediately after submitting to --server."),
     poll_interval: float = typer.Option(0.25, "--poll-interval", help="Polling interval in seconds for --server."),
     device: Optional[str] = typer.Option(None, "--device", help="Torch device override (e.g. cuda:0, cpu)."),
-    model_size: Optional[str] = typer.Option(None, "--model-size", help="Model size override (0.6B or 1.7B)."),
+    model_size: Optional[ModelSize] = typer.Option(None, "--model-size", help="Model size override."),
     no_normalize: bool = typer.Option(False, "--no-normalize", help="Disable RMS audio normalization."),
     no_trim: bool = typer.Option(False, "--no-trim", help="Disable leading/trailing silence trimming."),
     play: bool = typer.Option(False, "--play", help="Play generated WAV file(s) after synthesis."),
@@ -620,7 +641,7 @@ def clone(
     async_mode: bool = typer.Option(False, "--async", help="Return immediately after submitting to --server."),
     poll_interval: float = typer.Option(0.25, "--poll-interval", help="Polling interval in seconds for --server."),
     device: Optional[str] = typer.Option(None, "--device", help="Torch device override (e.g. cuda:0, cpu)."),
-    model_size: Optional[str] = typer.Option(None, "--model-size", help="Model size override (0.6B or 1.7B)."),
+    model_size: Optional[ModelSize] = typer.Option(None, "--model-size", help="Model size override."),
     no_normalize: bool = typer.Option(False, "--no-normalize", help="Disable RMS audio normalization."),
     no_trim: bool = typer.Option(False, "--no-trim", help="Disable leading/trailing silence trimming."),
     play: bool = typer.Option(False, "--play", help="Play generated WAV file(s) after synthesis."),

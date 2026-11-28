@@ -144,9 +144,10 @@ class ResonaEngine:
             )
         for i, lang in enumerate(language):
             if not isinstance(lang, str) or lang not in LANGUAGES:
+                idx_suffix = f" at index {i}" if count > 1 else ""
                 raise ValueError(
-                    f"Invalid language '{lang}' at index {i}. "
-                    "Use list_languages to see valid options."
+                    f"Invalid language '{lang}'{idx_suffix}. "
+                    f"Valid languages: {', '.join(LANGUAGES)}"
                 )
 
         normalized: dict[str, Any] = {
@@ -167,9 +168,10 @@ class ResonaEngine:
                 )
             for i, spk in enumerate(speaker):
                 if not isinstance(spk, str) or spk not in SPEAKERS:
+                    idx_suffix = f" at index {i}" if count > 1 else ""
                     raise ValueError(
-                        f"Invalid speaker '{spk}' at index {i}. "
-                        "Use list_speakers to see valid options."
+                        f"Invalid speaker '{spk}'{idx_suffix}. "
+                        f"Valid speakers: {', '.join(SPEAKERS)}"
                     )
             if instruct is not None and instruct != []:
                 if (

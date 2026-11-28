@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -182,6 +183,31 @@ class suppress_noise:
                 _suppress_stderr_proxy = None
 
 
+def _quiet_import_sox_if_missing() -> None:
+    """Pre-import upstream `sox` with OS stderr muted when the `sox` binary is absent."""
+    if "sox" in sys.modules or shutil.which("sox") is not None:
+        return
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        stderr_fd = sys.__stderr__.fileno() if sys.__stderr__ is not None else 2
+        saved_fd = os.dup(stderr_fd)
+    except (OSError, ValueError, AttributeError):
+        return
+    try:
+        with open(os.devnull, "w") as devnull:
+            os.dup2(devnull.fileno(), stderr_fd)
+            try:
+                import sox  # noqa: F401
+            except ImportError:
+                pass
+    finally:
+        os.dup2(saved_fd, stderr_fd)
+        os.close(saved_fd)
+
+
 class ModelManager:
     def __init__(
         self,
@@ -305,6 +331,8 @@ class ModelManager:
             logger.info("Loading %s model: %s", mode, self._get_model_path(mode))
             with suppress_noise():
                 import torch
+                if "qwen_tts" not in sys.modules and not logger.isEnabledFor(logging.INFO):
+                    _quiet_import_sox_if_missing()
                 from qwen_tts import Qwen3TTSModel
 
                 is_cpu = str(self._device).strip().lower().startswith("cpu")

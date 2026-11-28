@@ -200,6 +200,56 @@ class TestCliLocalGeneration:
         assert res_clone.exit_code == 0, res_clone.stderr
         assert clone_out.exists()
 
+    def test_invalid_speaker_and_language_show_inline_valid_options(self, monkeypatch, tmp_path: Path):
+        from resona.cli import app
+
+        _install_fake_qwen(monkeypatch, FakeTTSModel())
+
+        res_spk = runner.invoke(
+            app, ["speak", "Hello", "--speaker", "Nobody", "-o", str(tmp_path / "bad.wav")]
+        )
+        assert res_spk.exit_code == 1
+        assert "Invalid speaker 'Nobody'." in res_spk.stderr
+        assert "Valid speakers:" in res_spk.stderr
+        assert "Ryan" in res_spk.stderr
+        assert "list_speakers" not in res_spk.stderr
+        assert "at index 0" not in res_spk.stderr
+
+        res_lang = runner.invoke(
+            app, ["speak", "Hello", "--language", "Klingon", "-o", str(tmp_path / "badl.wav")]
+        )
+        assert res_lang.exit_code == 1
+        assert "Invalid language 'Klingon'." in res_lang.stderr
+        assert "Valid languages:" in res_lang.stderr
+        assert "English" in res_lang.stderr
+        assert "list_languages" not in res_lang.stderr
+
+    def test_model_size_enum_help_and_rejection(self, monkeypatch):
+        from resona.cli import app
+
+        for cmd in ("speak", "design", "clone"):
+            res_help = runner.invoke(app, [cmd, "--help"])
+            assert res_help.exit_code == 0
+            assert "0.6B|1.7B" in res_help.stdout
+
+        # Invalid --model-size must be rejected at parse time before ResonaEngine is touched.
+        res_bad = runner.invoke(app, ["speak", "hi", "--model-size", "9.9B"])
+        assert res_bad.exit_code == 2
+        combined = res_bad.stdout + res_bad.stderr
+        assert "0.6B" in combined and "1.7B" in combined
+
+    def test_sox_warning_filter_toggles_with_verbose_flag(self):
+        import logging
+        from resona.cli import _SoxWarningFilter, _configure_cli_logging
+
+        sox_logger = logging.getLogger("sox")
+        _configure_cli_logging(verbose=False)
+        assert any(isinstance(f, _SoxWarningFilter) for f in sox_logger.filters)
+
+        _configure_cli_logging(verbose=True)
+        assert not any(isinstance(f, _SoxWarningFilter) for f in sox_logger.filters)
+
+
 
 class TestCliServerRouting:
     def test_local_by_default_explicit_server_env_local_override_and_async(
